@@ -5,6 +5,7 @@ import type { ConditionalFormat } from "./cf.js";
 import type { AutoFilter } from "./filter.js";
 import { buildTable, type Table, type TableOptions } from "./table.js";
 import { buildPicture, type AddPictureOptions, type Picture } from "./picture.js";
+import { owners, shiftRows } from "./rows.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -328,6 +329,29 @@ export class Worksheet {
     return p;
   }
 
+  /**
+   * Insert `count` empty rows before row `at`, as Excel's Insert ▸ Sheet Rows: cells below move
+   * down, and formulas (on every sheet of the workbook), defined names, merges, links, validation,
+   * conditional formatting, the filter, tables and pictures follow them; ranges that span `at` grow.
+   * The new rows are blank. Throws, changing nothing, if cells would be pushed off the sheet or an
+   * array formula split.
+   */
+  insertRows(at: number, count = 1): void {
+    if (!Number.isInteger(count) || count < 0) throw new RangeError(`row count must be a whole number ≥ 0: ${count}`);
+    shiftRows(this, { at, count });
+  }
+
+  /**
+   * Delete `count` rows starting at row `at`, as Excel's Delete ▸ Sheet Rows: their cells go, cells
+   * below move up, and what points at cells follows; references to deleted cells become #REF!,
+   * ranges shrink, and merges, rules and pictures left with no rows go. Throws, changing nothing,
+   * if it would split an array formula or delete a table's header or totals row without the table.
+   */
+  deleteRows(at: number, count = 1): void {
+    if (!Number.isInteger(count) || count < 0) throw new RangeError(`row count must be a whole number ≥ 0: ${count}`);
+    shiftRows(this, { at, count: -count });
+  }
+
   /** Remove the table with this name (case-insensitive); its cells stay. Returns whether one was removed. */
   removeTable(name: string): boolean {
     const i = this.tables.findIndex((t) => t.name.toLowerCase() === name.toLowerCase());
@@ -493,6 +517,7 @@ export class Workbook {
     if (this.sheet(n)) throw new Error(`duplicate sheet name: "${n}"`);
     const ws = new Worksheet(n);
     this.sheets.push(ws);
+    owners.set(ws, this);
     return ws;
   }
 

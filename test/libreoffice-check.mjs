@@ -281,3 +281,27 @@ console.log("LibreOffice read the streamed files");
   }
 }
 console.log("LibreOffice computed the array formulas");
+
+// Inserting and deleting rows: the formulas and the name that follow the cells compute as expected.
+{
+  const rwb = new Workbook();
+  const rs = rwb.addSheet("Rows");
+  for (let r = 1; r <= 5; r++) rs.set(`A${r}`, r);
+  rs.cell("C8").formula = "SUM(A1:A5)";
+  rs.cell("D8").formula = "A5*2";
+  rs.cell("E8").formula = "Five*3";
+  rwb.names.push({ name: "Five", ref: "Rows!$A$5" });
+  rs.insertRows(3, 2);
+  rs.set("A3", 100);
+  rs.deleteRows(1);
+  const rf = join(dir, "rows.xlsx");
+  writeFileSync(rf, await write(rwb));
+  execFileSync("soffice", ["--headless", "--convert-to", "csv", "--outdir", dir, rf], { stdio: "inherit" });
+  const rcsv = readFileSync(join(dir, "rows.csv"), "utf8").trim().split(/\r?\n/);
+  const want = ["2,,,,", "100,,,,", ",,,,", "3,,,,", "4,,,,", "5,,,,", ",,,,", ",,,,", ",,114,10,15"];
+  if (JSON.stringify(rcsv) !== JSON.stringify(want)) {
+    console.error("rows CSV:", JSON.stringify(rcsv), "expected", JSON.stringify(want));
+    process.exit(1);
+  }
+}
+console.log("LibreOffice computed the formulas after inserting and deleting rows");

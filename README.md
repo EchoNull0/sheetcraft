@@ -69,6 +69,16 @@ ws.cell("B2").note = { text: "Checked", author: "Ann" }; // hover note
 wb.names.push({ name: "Rate", ref: "0.08" }, { name: "Total", ref: "Sales!$B$2:$B$9" });
 ```
 
+### Inserting and deleting rows
+
+```ts
+ws.insertRows(5, 2);   // two blank rows before row 5
+ws.deleteRows(10);     // row 10
+ws.deleteRows(3, 4);   // rows 3-6
+```
+
+These work as Insert ▸ Sheet Rows and Delete ▸ Sheet Rows in Excel: the cells below move, and so does everything that points at cells. Formulas on every sheet of the workbook, defined names, merges, range links, validation, conditional formatting, the filter, tables, pictures and the charts and shapes kept from a file all follow. Ranges that cross the insertion point grow and ranges that lose rows shrink. A reference to a deleted cell becomes `#REF!`, and merges, rules and stretching pictures with no rows left are removed. Inserted rows are blank, without values, formatting or height. Edits that Excel refuses throw and change nothing: pushing cells off the bottom of the sheet, splitting an array formula, or deleting a table's header or totals row without deleting the whole table. Hyperlinks to places in the workbook (`"#Sheet!A5"`) stay as written, as they do in Excel.
+
 ### Data validation
 
 ```ts
@@ -235,6 +245,8 @@ for await (const row of book.rows("Data")) {
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
+Rows: inserting and deleting rows (`ws.insertRows`, `ws.deleteRows`) as Excel does, with formulas, names, merges, rules, tables and pictures following.
+
 Formulas: a shared formula (how Excel stores a formula filled down or across) is read into every cell of its block, with its references moved as Excel moves them, and written back as ordinary formulas. Array formulas (Ctrl+Shift+Enter) keep the range they fill in `cell.arrayRange`.
 
 Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles, rich text in cells.
@@ -253,7 +265,7 @@ Filters: `ws.autoFilter` with value, custom, top 10 and dynamic criteria, date g
 
 Tables: name, range, header and totals rows, column names, totals functions and labels, calculated columns, style and banding, filter buttons (each column's can be hidden: `hiddenButton`). Filter and sort settings, area styles and Excel extensions of a read table are kept while its range stays the same; a query table keeps its connection part.
 
-Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), colour and icon filters, the sort state, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), colour and icon filters, the sort state, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, also after rows are inserted or deleted (it moves with its rows, but its data range does not). Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
