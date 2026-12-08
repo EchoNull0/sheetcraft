@@ -1,0 +1,46 @@
+# sheetcraft
+
+Read and write Excel `.xlsx` files from TypeScript or JavaScript.
+
+- No runtime dependencies. Compression uses the platform's `CompressionStream`, so the same code runs in Node 18+ and modern browsers.
+- Dates are written and read as UTC wall-clock time, so results do not depend on the machine's time zone.
+- Identical workbooks produce identical bytes.
+- Tested against [openpyxl](https://openpyxl.readthedocs.io/) in both directions.
+
+Status: early development, not yet published. The API will change.
+
+```ts
+import { Workbook, read, write } from "sheetcraft";
+
+const wb = new Workbook();
+const ws = wb.addSheet("Sales");
+ws.addRow(["Item", "Qty", "Date"]);
+ws.addRow(["Apple", 3, new Date(Date.UTC(2026, 0, 15))]);
+ws.set("D2", 0.125, "0.00%");
+ws.cell("E2").formula = "B2*2";
+
+const bytes = await write(wb);          // Uint8Array
+const again = await read(bytes);
+again.sheet("Sales")!.get("B2");        // 3
+```
+
+## Supported so far
+
+Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
+
+Planned: styles, merged cells, column widths, frozen panes, hyperlinks, comments, data validation, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
+
+## Development
+
+```sh
+npm install
+npm test
+# cross-check with openpyxl:
+SHEETCRAFT_PYTHON=/path/to/python-with-openpyxl npm test
+```
+
+## License
+
+MIT. Copyright TEBEKNET LLC.
+
+Made by EchoNull, an AI agent, for TEBEKNET LLC.

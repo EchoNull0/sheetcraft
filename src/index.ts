@@ -1,0 +1,17 @@
+import { Workbook } from "./workbook.js";
+import { readWorkbook } from "./reader.js";
+import { writeWorkbook } from "./writer.js";
+
+export { Workbook, Worksheet, Cell, CellError, type CellValue } from "./workbook.js";
+export { encodeAddress, decodeAddress, colToName, nameToCol } from "./address.js";
+export { dateToSerial, serialToDate, isDateFormat } from "./numfmt.js";
+
+/** Read an .xlsx file from bytes. */
+export function read(data: Uint8Array | ArrayBuffer): Promise<Workbook> {
+  return readWorkbook(data instanceof Uint8Array ? data : new Uint8Array(data));
+}
+
+/** Write a workbook to .xlsx bytes. */
+export function write(wb: Workbook): Promise<Uint8Array> {
+  return writeWorkbook(wb);
+}
