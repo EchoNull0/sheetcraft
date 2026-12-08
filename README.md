@@ -135,6 +135,34 @@ ws.addPicture(readFileSync("chart.png"), "J2", { width: 320, height: 200 });    
 
 At one cell a picture keeps its size and moves with the cell; over a range it is stretched to fill it and moves with its top-left cell, as a picture Excel inserts. PNG, JPEG, GIF and BMP are recognised from their bytes, and their size read from the header; other formats (`emf`, `wmf`, `tiff`, `svg`, `webp`) need `{ type, width, height }`. Pictures read from a file are in `ws.pictures` with their bytes, format, name, alt text and `anchor`, which can be changed or removed: `{ type: "twoCell", from, to, editAs }`, `{ type: "oneCell", from, width, height }` or `{ type: "absolute", x, y, width, height }`. Corners are a cell (1-based) and an offset into it; offsets and sizes are in EMU (`EMU_PER_PIXEL` = 9525). Charts and shapes in the same drawing are kept, in their place among the pictures. A picture as read also keeps its cropping, effects and link while its bytes stay the same. Equal images are stored once.
 
+### Moving from exceljs
+
+`sheetcraft/exceljs` has the exceljs API most programs use, so moving over can start with the import:
+
+```ts
+import ExcelJS from "sheetcraft/exceljs";   // was: import ExcelJS from "exceljs";
+
+const wb = new ExcelJS.Workbook();
+const ws = wb.addWorksheet("Sales", { views: [{ state: "frozen", ySplit: 1 }] });
+ws.columns = [
+  { header: "Id", key: "id", width: 10 },
+  { header: "Name", key: "name", width: 32 },
+];
+ws.addRow({ id: 1, name: "John Doe" });
+ws.getRow(1).font = { bold: true };
+ws.getCell("C2").value = { formula: "A2*2", result: 2 };
+await wb.xlsx.writeFile("sales.xlsx");
+```
+
+Covered: `Workbook` (`xlsx.readFile`, `writeFile`, `load`, `writeBuffer`, `read` and `write` on streams, `addWorksheet`, `getWorksheet`, `worksheets`, `eachSheet`, `removeWorksheet`), `Worksheet` (`getCell`, `getRow`, `getRows`, `findRow`, `addRow`, `addRows`, `eachRow`, `getSheetValues`, `columns`, `getColumn`, `rowCount` and the other counts, `mergeCells`, `unMergeCells`, `views` for frozen panes, `state`), `Row` and `Column` (`values`, `getCell`, `eachCell`, keys and headers, `height`, `width`, `hidden`, `outlineLevel`, styles), and `Cell` (every kind of value, `type`, `text`, `formula`, `result`, `hyperlink`, `note`, `isMerged`, `master`, `numFmt`, `font`, `fill`, `border`, `alignment`, `protection`, `style`). A style set on a row or column also goes to cells made in it later, as in exceljs.
+
+The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the same values, types, text, counts and styles, writes files that both libraries and openpyxl read the same, and each reads the other's file the same; CI checks this ([test/exceljs-parity.mjs](test/exceljs-parity.mjs)). Differences:
+
+- A shared formula read from a file is a plain formula in each cell (`{ formula: "A3*2" }`), where exceljs gives `{ sharedFormula: "A2" }`; `cell.formula` is the same text in both.
+- A formula's leading `=` is dropped; exceljs writes it into the file, where formulas have no `=`.
+- A style object you get from a cell is a copy: change it by assigning, `cell.font = { ...cell.font, bold: true }`, not `cell.font.bold = true`.
+- Not there yet: images, tables, conditional formatting, data validation, defined names, `autoFilter`, page setup, inserting and removing rows (`spliceRows`, `insertRow`), and the streaming `stream.xlsx` classes. Document properties (`creator`, `created`, …) are accepted but not written. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+
 ### Large files
 
 `WorkbookWriter` writes rows out as you add them, so a sheet of a million rows needs little memory. The file comes out as a stream while it is being made:
@@ -205,7 +233,7 @@ Not kept yet: phonetic guides (furigana) in text, threaded comments, form contro
 
 Large files: streaming writer (`WorkbookWriter`) and reader (`WorkbookReader`), ZIP64 reading and writing.
 
-Planned: an exceljs-compatible layer.
+exceljs-compatible API: `sheetcraft/exceljs`, see Moving from exceljs.
 
 ## Development
 

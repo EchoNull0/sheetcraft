@@ -39,3 +39,19 @@ jobs:
       - run: node test/libreoffice-check.mjs
         env:
           SHEETCRAFT_PYTHON: python
+  exceljs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install openpyxl==3.1.5
+      - run: npm ci && npm run build
+      - run: npm install --no-save exceljs@4.4.0
+      - run: node test/exceljs-parity.mjs
+        env:
+          SHEETCRAFT_PYTHON: python

@@ -198,6 +198,8 @@ export interface Freeze {
 export class Worksheet {
   /** Cells keyed internally by position; use cell()/getCell()/cells(). */
   private readonly map = new Map<number, Cell>();
+  /** Bumped whenever a cell is added or removed, so indexes over the cells know to rebuild. */
+  private version = 0;
   /** Merged ranges as "A1:B2". Use merge()/unmerge() to keep them valid. */
   readonly merges: string[] = [];
   /** Column widths and visibility by 1-based column number. Use column(). */
@@ -235,6 +237,7 @@ export class Worksheet {
     if (!c) {
       c = new Cell(row, col);
       this.map.set(k, c);
+      this.version++;
     }
     return c;
   }
@@ -270,7 +273,7 @@ export class Worksheet {
 
   deleteCell(ref: string) {
     const { row, col } = decodeAddress(ref);
-    this.map.delete(key(row, col));
+    if (this.map.delete(key(row, col))) this.version++;
   }
 
   /** Column settings (created on first use). Accepts a number or a letter name such as "C". */
@@ -389,7 +392,25 @@ export function takeCells(ws: Worksheet, lastRow: number): Cell[] {
       out.push(c);
       map.delete(k);
     }
+  ws["version"]++;
   return out.sort((a, b) => a.row - b.row || a.col - b.col);
+}
+
+const rowIndexes = new WeakMap<Worksheet, { version: number; rows: Map<number, Cell[]> }>();
+
+/** The sheet's cells by row, each row's cells by column; rebuilt only after cells are added or removed. */
+export function cellsByRow(ws: Worksheet): Map<number, Cell[]> {
+  const v = ws["version"];
+  const known = rowIndexes.get(ws);
+  if (known && known.version === v) return known.rows;
+  const rows = new Map<number, Cell[]>();
+  for (const c of ws.cells()) {
+    let list = rows.get(c.row);
+    if (!list) rows.set(c.row, (list = []));
+    list.push(c);
+  }
+  rowIndexes.set(ws, { version: v, rows });
+  return rows;
 }
 
 /** Number of cells a sheet holds. */

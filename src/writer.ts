@@ -479,7 +479,8 @@ export function commentsXml(ws: Worksheet, notes: Cell[]): string {
     let id = authors.indexOf(author);
     if (id < 0) id = authors.push(author) - 1;
     const space = /^\s|\s$|\n/.test(n.text) ? ' xml:space="preserve"' : "";
-    return `<comment ref="${c.address}" authorId="${id}"><text><t${space}>${escapeText(n.text)}</t></text></comment>`;
+    // one run rather than bare <t>: both are valid, but some readers (exceljs) only see runs
+    return `<comment ref="${c.address}" authorId="${id}"><text><r><t${space}>${escapeText(n.text)}</t></r></text></comment>`;
   });
   return (
     HEAD +

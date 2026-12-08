@@ -6,6 +6,16 @@
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./exceljs": {
+      "types": "./dist/src/exceljs.d.ts",
+      "default": "./dist/src/exceljs.js"
+    }
+  },
   "files": [
     "dist/src",
     "LICENSE",

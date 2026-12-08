@@ -1,0 +1,248 @@
+// Run the same code against exceljs and sheetcraft/exceljs and compare what each sees, what each
+// writes (read back by both, and by openpyxl when SHEETCRAFT_PYTHON is set) and what each reads
+// from the other's file.
+// Usage: npm install --no-save exceljs@4.4.0 && npm run build && node test/exceljs-parity.mjs
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import * as ours from "../dist/src/exceljs.js";
+
+const require = createRequire(process.env.EXCELJS_DIR ? join(process.env.EXCELJS_DIR, "x.js") : import.meta.url);
+const theirs = require("exceljs");
+const PY = process.env.SHEETCRAFT_PYTHON;
+const ORACLE = join(dirname(fileURLToPath(import.meta.url)), "oracle.py");
+const dir = process.env.PARITY_DIR ?? mkdtempSync(join(tmpdir(), "sheetcraft-parity-"));
+let failures = 0;
+
+const stops = [{ position: 0, color: { argb: "FF000000" } }, { position: 1, color: { argb: "FFFFFFFF" } }];
+
+/** The code under test: what a typical exceljs program does. */
+function build(lib) {
+  const wb = new lib.Workbook();
+  wb.creator = "me";
+  const ws = wb.addWorksheet("Sales", { views: [{ state: "frozen", ySplit: 1 }] });
+  ws.columns = [
+    { header: "Id", key: "id", width: 10 },
+    { header: "Name", key: "name", width: 32 },
+    { header: "D.O.B.", key: "dob", width: 15 },
+  ];
+  ws.addRow({ id: 1, name: "John Doe", dob: new Date(Date.UTC(1970, 0, 1)) });
+  ws.addRow([2, "Jane Doe", new Date(Date.UTC(1965, 0, 7, 12, 30))]);
+  ws.addRows([[3, "한글 <&>"], { id: 4, name: "x", nokey: 9 }]);
+  const sparse = [];
+  sparse[2] = "sparse B";
+  ws.addRow(sparse);
+  ws.getCell("D2").value = { formula: "A2*2", result: 2 };
+  ws.getCell("D3").value = { sharedFormula: "D2", result: 4 };
+  ws.getCell("D4").value = { formula: "A4&\"x\"" };
+  ws.getCell("E2").value = { text: "site", hyperlink: "https://example.com/" };
+  ws.getCell("E3").value = { richText: [{ text: "a " }, { text: "bold", font: { bold: true, color: { argb: "FFFF0000" } } }] };
+  ws.getCell("E4").value = { error: "#N/A" };
+  ws.getCell("E5").value = true;
+  ws.getCell(6, 5).value = -1.5e-7;
+  ws.getCell(7, 5).value = "row/col";
+  ws.getCell("F2").value = 0.125;
+  ws.getCell("F2").numFmt = "0.00%";
+  ws.getRow(1).font = { bold: true, underline: true };
+  ws.getCell("A2").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } };
+  ws.getCell("A3").fill = { type: "pattern", pattern: "darkTrellis", fgColor: { argb: "FFFF0000" }, bgColor: { theme: 4, tint: 0.4 } };
+  ws.getCell("B2").border = { top: { style: "thin" }, bottom: { style: "double", color: { argb: "FF0000FF" } }, diagonal: { up: true, style: "dashed" } };
+  ws.getCell("B3").alignment = { horizontal: "center", vertical: "middle", wrapText: true, textRotation: -30 };
+  ws.getCell("B4").alignment = { textRotation: "vertical", readingOrder: "rtl", indent: 2 };
+  ws.getCell("B5").alignment = { textRotation: 45, vertical: "top", shrinkToFit: true };
+  ws.getCell("C5").fill = { type: "gradient", gradient: "angle", degree: 45, stops };
+  ws.getCell("C6").fill = { type: "gradient", gradient: "path", center: { left: 0.5, top: 0.5 }, stops };
+  ws.getCell("C7").font = { name: "Arial", size: 14, italic: true, strike: true, underline: "double", vertAlign: "superscript", color: { theme: 1 } };
+  ws.getCell("C7").value = "styled";
+  ws.mergeCells("G1:H2");
+  ws.getCell("G1").value = "merged";
+  ws.mergeCells(4, 7, 5, 8);
+  ws.getCell("H5").value = "into master";
+  ws.getRow(3).height = 30;
+  ws.getColumn("C").hidden = true;
+  ws.getColumn(4).width = 12.5;
+  ws.getRow(6).hidden = true;
+  ws.getCell("A8").value = "unlocked";
+  ws.getCell("A8").protection = { locked: false };
+  ws.getCell("A9").value = "noted";
+  ws.getCell("A9").note = "a note";
+  ws.getCell("A10").value = "all";
+  ws.getCell("A10").style = { numFmt: "@", font: { bold: true }, alignment: { horizontal: "right" } };
+  const other = wb.addWorksheet("Other", { state: "hidden" });
+  other.getCell("A1").value = "x";
+  const third = wb.addWorksheet("Third");
+  third.views = [{ state: "frozen", xSplit: 2, ySplit: 3 }];
+  third.getColumn(2).values = [1, 2, 3];
+  third.getRow(5).values = { };
+  third.getRow(6).values = [, "B6", , "D6"];
+  third.unMergeCells("A1");
+  return wb;
+}
+
+const CELLS = ["A1", "B1", "C1", "A2", "B2", "C2", "D2", "D3", "D4", "E2", "E3", "E4", "E5", "E6", "E7", "F2", "A3", "B3", "B4", "B5", "C5", "C6", "C7", "G1", "H2", "G4", "H5", "A5", "B6", "A8", "A9", "A10", "Z99"];
+/** JSON with sorted keys and dates as ISO text, so values compare whatever their key order. */
+const json = (v) =>
+  JSON.stringify(v, function (k, x) {
+    const raw = this[k];
+    if (raw instanceof Date) return `date:${raw.toISOString()}`;
+    if (x && typeof x === "object" && !Array.isArray(x)) return Object.fromEntries(Object.keys(x).sort().map((key) => [key, x[key]]));
+    return x;
+  });
+/** Style objects without empty parts, keys sorted, so the two libraries' shapes compare. */
+function tidy(o) {
+  if (o === undefined || o === null) return undefined;
+  if (Array.isArray(o)) return o.map(tidy);
+  if (typeof o !== "object" || o instanceof Date) return o;
+  const out = {};
+  for (const k of Object.keys(o).sort()) {
+    const v = tidy(o[k]);
+    if (v === undefined || v === false) continue;
+    if (typeof v === "object" && !Array.isArray(v) && !(v instanceof Date) && Object.keys(v).length === 0) continue;
+    out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+/** A font without the default font's properties, which files spell out and readers fill in. */
+function fontTidy(font) {
+  if (!font) return undefined;
+  const f = { ...font };
+  if (f.name === "Calibri") delete f.name;
+  if (f.size === 11) delete f.size;
+  if (f.family === 2) delete f.family;
+  if (f.scheme === "minor") delete f.scheme;
+  if (f.color?.theme === 1 && Object.keys(f.color).length === 1) delete f.color;
+  return Object.keys(f).length ? f : undefined;
+}
+/** What exceljs fills in when reading a file: the default font and empty fills/borders. */
+function readTidy(style) {
+  const s = tidy(style) ?? {};
+  if (s.font) s.font = fontTidy(s.font);
+  if (s.fill?.pattern === "none") delete s.fill;
+  return tidy(s);
+}
+/**
+ * A read value in one form. Known difference: exceljs reads a shared formula as { formula, ref,
+ * shareType } and { sharedFormula } in the other cells; sheetcraft reads plain formulas (the same
+ * cell.formula text). Rich-text fonts: as readTidy.
+ */
+function readValue(v, cell) {
+  if (v && typeof v === "object" && ("sharedFormula" in v || v.shareType === "shared")) return { formula: cell.formula, result: v.result };
+  if (v && typeof v === "object" && "richText" in v) return { richText: v.richText.map((r) => (fontTidy(r.font) ? { text: r.text, font: fontTidy(r.font) } : { text: r.text })) };
+  return v;
+}
+
+/** Everything the test looks at, as one comparable object. */
+function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
+  const out = {};
+  out.sheets = wb.worksheets.map((w) => [w.name, w.state, w.id]);
+  wb.eachSheet((ws, id) => {
+    const p = (out[ws.name] = {});
+    p.id = id;
+    p.counts = [ws.rowCount, ws.actualRowCount, ws.columnCount, ws.actualColumnCount];
+    p.views = (ws.views ?? []).filter((v) => v.state === "frozen").map((v) => [v.xSplit ?? 0, v.ySplit ?? 0]);
+    p.rows = [];
+    ws.eachRow((row, n) => p.rows.push([n, json(row.values.map((v, i) => valueFix(v, row.getCell(i)))), row.cellCount, row.actualCellCount, row.hasValues, row.height, row.hidden]));
+    p.emptyRows = [];
+    ws.eachRow({ includeEmpty: true }, (row, n) => p.emptyRows.push(n));
+    p.sheetValues = json(ws.getSheetValues().map((r, n) => (r && r.length ? r.map((v, i) => valueFix(v, ws.getCell(n, i))) : null)));
+    p.cells = {};
+    for (const a of CELLS) {
+      const c = ws.getCell(a);
+      p.cells[a] = {
+        type: c.type,
+        value: json(valueFix(c.value, c)),
+        text: c.type === 4 ? undefined : c.text,
+        merged: [c.isMerged, c.master.address],
+        formula: c.formula,
+        result: json(c.result),
+        hyperlink: c.hyperlink,
+        note: c.note === undefined ? undefined : typeof c.note === "string" ? c.note : c.note.texts.map((t) => t.text).join(""),
+        numFmt: c.numFmt === "General" ? undefined : c.numFmt,
+        style: styleFix({ font: c.font, fill: c.fill, border: c.border, alignment: c.alignment, protection: c.protection }),
+      };
+    }
+    p.columns = ws.columns.map((c) => [c.number, c.letter, c.width, c.hidden]);
+    const eachCell = [];
+    ws.getRow(2).eachCell((c, n) => eachCell.push(n));
+    ws.getRow(2).eachCell({ includeEmpty: true }, (c, n) => eachCell.push(-n));
+    p.eachCell = eachCell;
+    const colB = [];
+    ws.getColumn(2).eachCell((c, n) => colB.push([n, json(c.value)]));
+    p.colB = colB;
+    p.colBValues = json(ws.getColumn(2).values);
+  });
+  return out;
+}
+
+function compare(label, a, b, expected = []) {
+  const diffs = [];
+  const walk = (x, y, path) => {
+    if (json(x) === json(y)) return;
+    if (expected.some((e) => path.startsWith(e))) return;
+    if (x && y && typeof x === "object" && typeof y === "object" && !Array.isArray(x)) {
+      for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) walk(x[k], y[k], `${path}.${k}`);
+    } else diffs.push(`${path}: exceljs ${json(x)} | sheetcraft ${json(y)}`);
+  };
+  walk(a, b, "");
+  if (diffs.length) {
+    failures++;
+    console.error(`✗ ${label}\n  ${diffs.join("\n  ")}`);
+  } else console.log(`✓ ${label}`);
+}
+
+// Probing makes cells (getCell does), so the files are written from fresh builds.
+compare("in memory", probe(build(theirs)), probe(build(ours)));
+
+const fileTheirs = join(dir, "exceljs.xlsx");
+const fileOurs = join(dir, "sheetcraft.xlsx");
+writeFileSync(fileTheirs, await build(theirs).xlsx.writeBuffer());
+writeFileSync(fileOurs, await build(ours).xlsx.writeBuffer());
+
+async function load(lib, file) {
+  const wb = new lib.Workbook();
+  await wb.xlsx.readFile(file);
+  return wb;
+}
+const opts = { styleFix: readTidy, valueFix: readValue };
+const tt = probe(await load(theirs, fileTheirs), opts);
+compare("exceljs reads both files the same", tt, probe(await load(theirs, fileOurs), opts));
+compare("both read exceljs's file the same", tt, probe(await load(ours, fileTheirs), opts));
+compare("both read their own file the same", tt, probe(await load(ours, fileOurs), opts));
+
+if (PY) {
+  const dump = (f) => {
+    const r = spawnSync(PY, ["-I", ORACLE, "dump", f], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    const d = JSON.parse(r.stdout);
+    delete d.namedStyles;
+    // cells by address, so a difference points at the cell
+    // and without the default font, which exceljs spells out on every styled cell; note authors
+    // differ (exceljs writes "Author", sheetcraft none)
+    for (const sh of d.sheets) {
+      sh.cells = Object.fromEntries(
+        sh.cells.map((c) => {
+          if (c.style?.font) {
+            const font = fontTidy(c.style.font);
+            if (font) c.style.font = font;
+            else delete c.style.font;
+            if (!Object.keys(c.style).length) delete c.style;
+          }
+          return [c.ref, c];
+        }),
+      );
+      for (const n of Object.values(sh.notes ?? {})) delete n.author;
+    }
+    d.sheets = Object.fromEntries(d.sheets.map((sh) => [sh.name, sh]));
+    return d;
+  };
+  compare("openpyxl reads both files the same", dump(fileTheirs), dump(fileOurs));
+}
+
+if (failures) {
+  console.error(`${failures} comparison(s) differ`);
+  process.exit(1);
+}
+console.log("sheetcraft/exceljs matches exceljs");
