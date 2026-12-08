@@ -11,6 +11,7 @@ import openpyxl
 from openpyxl.cell.cell import ERROR_CODES
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.hyperlink import Hyperlink
+from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.utils import get_column_letter
 from openpyxl.styles import Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
 
@@ -143,7 +144,21 @@ def layout_out(ws):
             link += "#" + h.location
         links[row.coordinate] = drop_none({"link": link, "tooltip": h.tooltip})
     return {"merges": sorted(str(r) for r in ws.merged_cells.ranges), "columns": cols, "rows": rows,
-            "freeze": ws.freeze_panes, "links": links}
+            "freeze": ws.freeze_panes, "links": links,
+            "validations": [validation_out(v) for v in ws.data_validations.dataValidation]}
+
+
+def validation_out(v):
+    """A data validation in sheetcraft's shape."""
+    return drop_none({
+        "ref": str(v.sqref), "type": v.type or "any",
+        "operator": v.operator if v.operator != "between" else None,
+        "formula1": v.formula1, "formula2": v.formula2,
+        "allowBlank": v.allow_blank, "hideDropDown": v.showDropDown,
+        "showInputMessage": v.showInputMessage, "promptTitle": v.promptTitle, "prompt": v.prompt,
+        "showErrorMessage": v.showErrorMessage, "errorStyle": v.errorStyle if v.errorStyle != "stop" else None,
+        "errorTitle": v.errorTitle, "error": v.error,
+    })
 
 
 def names_out(wb):
@@ -185,6 +200,15 @@ def layout_in(ws, sh):
         else:
             h = Hyperlink(ref=ref, target=link, tooltip=info.get("tooltip"))
         ws[ref].hyperlink = h
+    for v in sh.get("validations", []):
+        dv = DataValidation(type=None if v["type"] == "any" else v["type"], operator=v.get("operator"),
+                            formula1=v.get("formula1"), formula2=v.get("formula2"),
+                            allow_blank=v.get("allowBlank", False), showDropDown=v.get("hideDropDown", False),
+                            showInputMessage=v.get("showInputMessage", False), promptTitle=v.get("promptTitle"),
+                            prompt=v.get("prompt"), showErrorMessage=v.get("showErrorMessage", False),
+                            errorStyle=v.get("errorStyle"), errorTitle=v.get("errorTitle"), error=v.get("error"),
+                            sqref=v["ref"])
+        ws.add_data_validation(dv)
 
 
 def names_in(wb, names):

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Workbook, read, write, decodeAddress, encodeAddress, type DefinedName } from "../src/index.js";
+import { Workbook, read, write, decodeAddress, encodeAddress, listFormula, type DataValidation, type DefinedName } from "../src/index.js";
 import { readZip } from "../src/zip.js";
 
 const PY = process.env.SHEETCRAFT_PYTHON;
@@ -28,6 +28,7 @@ interface SheetSpec {
   rows: Record<string, { height?: number; hidden?: boolean }>;
   freeze: string | null; // openpyxl's form: top-left unfrozen cell
   links: Record<string, { link: string; tooltip?: string }>;
+  validations: DataValidation[];
 }
 
 const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
@@ -53,6 +54,21 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
         A9: { link: "#'Other sheet'!B2" },
         A10: { link: "https://example.com/page#sec" },
       },
+      validations: [
+        {
+          ref: "D2:D20 F2", type: "list", formula1: '"Yes,No,\"Maybe\""', allowBlank: true,
+          showInputMessage: true, promptTitle: "Pick", prompt: "Yes or no & <more>",
+          showErrorMessage: true, errorStyle: "warning", errorTitle: "Hmm", error: "Not in the list",
+        },
+        { ref: "E2:E20", type: "whole", formula1: "1", formula2: "10", showErrorMessage: true },
+        { ref: "G2", type: "decimal", operator: "greaterThanOrEqual", formula1: "0.5" },
+        { ref: "H2:H5", type: "date", operator: "lessThan", formula1: "DATE(2027,1,1)", errorStyle: "information" },
+        { ref: "I2", type: "textLength", operator: "notBetween", formula1: "3", formula2: "5" },
+        { ref: "J2", type: "custom", formula1: "AND(J2>0,J2<B2)" },
+        { ref: "K2", type: "any", showInputMessage: true, prompt: "Just a hint" },
+        { ref: "L2", type: "list", formula1: "$A$7:$A$10", hideDropDown: true },
+        { ref: "M2", type: "time", operator: "greaterThan", formula1: "0.5" },
+      ],
     },
     {
       name: "Other sheet",
@@ -62,8 +78,9 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
       rows: {},
       freeze: "A3",
       links: {},
+      validations: [{ ref: "B1:B3", type: "list", formula1: "Layout!$A$7:$A$10" }],
     },
-    { name: "Cols", cells: [], merges: [], columns: {}, rows: {}, freeze: "C1", links: {} },
+    { name: "Cols", cells: [], merges: [], columns: {}, rows: {}, freeze: "C1", links: {}, validations: [] },
   ],
   names: [
     { name: "Total", ref: "Layout!$B$2:$B$5" },
@@ -84,6 +101,9 @@ const freezeToObj = (tl: string | null) => {
   return { rows: row - 1, cols: col - 1 };
 };
 
+/** openpyxl keeps a validation's ranges in a set, so their order is not stable. */
+const sortRefs = (vs: DataValidation[]) => vs.map((v) => ({ ...v, ref: v.ref.split(" ").sort().join(" ") }));
+
 function build(): Workbook {
   const wb = new Workbook();
   for (const sh of SPEC.sheets) {
@@ -98,6 +118,7 @@ function build(): Workbook {
       cell.hyperlink = l.link;
       if (l.tooltip) cell.hyperlinkTooltip = l.tooltip;
     }
+    ws.validations.push(...sh.validations.map((v) => ({ ...v })));
   }
   wb.names.push(...SPEC.names.map((n) => ({ ...n })));
   return wb;
@@ -116,6 +137,7 @@ function checkWorkbook(wb: Workbook) {
     const links: Record<string, unknown> = {};
     for (const c of ws.cells()) if (c.hyperlink) links[c.address] = c.hyperlinkTooltip ? { link: c.hyperlink, tooltip: c.hyperlinkTooltip } : { link: c.hyperlink };
     assert.deepEqual(links, sh.links, `${where} links`);
+    assert.deepEqual(sortRefs(ws.validations), sortRefs(sh.validations), `${where} validations`);
   }
   const sortNames = (a: DefinedName[]) => [...a].sort((x, y) => (x.name + (x.sheet ?? "")).localeCompare(y.name + (y.sheet ?? "")));
   assert.deepEqual(sortNames(wb.names), sortNames(SPEC.names), "names");
@@ -182,6 +204,7 @@ test("openpyxl reads the layout we write", { skip }, async () => {
     assert.deepEqual(got.rows, sh.rows, `${sh.name} rows`);
     assert.equal(got.freeze, sh.freeze, `${sh.name} freeze`);
     assert.deepEqual(got.links, sh.links, `${sh.name} links`);
+    assert.deepEqual(sortRefs(got.validations), sortRefs(sh.validations), `${sh.name} validations`);
   }
   const key = (n: any) => n.name + (n.sheet ?? "");
   assert.deepEqual([...dump.names].sort((a, b) => key(a).localeCompare(key(b))), [...SPEC.names].sort((a, b) => key(a).localeCompare(key(b))));
@@ -193,4 +216,65 @@ test("we read the layout openpyxl writes", { skip }, async () => {
   writeFileSync(specFile, JSON.stringify(SPEC));
   py("make", specFile, file);
   checkWorkbook(await read(readFileSync(file)));
+});
+
+test("data validation checks and helpers", async () => {
+  assert.equal(listFormula(["Yes", 'Say "hi"']), '"Yes,Say ""hi"""');
+  assert.throws(() => listFormula(["a,b"]), /commas/);
+  assert.throws(() => listFormula([]), /at least one/);
+  assert.throws(() => listFormula(["x".repeat(256)]), /255/);
+  listFormula(["x".repeat(255)]);
+
+  const bad: [Partial<DataValidation>, RegExp][] = [
+    [{ ref: "A0" }, /bad data validation range/],
+    [{ ref: " " }, /bad data validation range/],
+    [{ type: "nope" as any }, /unknown type/],
+    [{ type: "whole", formula1: "1", operator: "about" as any }, /unknown operator/],
+    [{ errorStyle: "loud" as any }, /unknown errorStyle/],
+    [{ type: "list" }, /formula1 is required/],
+    [{ type: "whole", formula1: "1" }, /formula2 is required for between/],
+    [{ type: "date", formula1: "1", operator: "notBetween" }, /formula2 is required for notBetween/],
+    [{ promptTitle: "x".repeat(33) }, /promptTitle longer than 32/],
+    [{ error: "x".repeat(256) }, /error longer than 255/],
+    [{ type: "custom", formula1: "x".repeat(256) }, /formula1 longer than 255/],
+  ];
+  for (const [v, re] of bad) {
+    const wb = new Workbook();
+    wb.addSheet().validations.push({ ref: "A1", type: "any", ...v } as DataValidation);
+    await assert.rejects(write(wb), re, JSON.stringify(v));
+  }
+
+  // Fine: one-sided comparison, leading "=", ranges written loosely.
+  const wb = new Workbook();
+  const ws = wb.addSheet();
+  ws.validations.push(
+    { ref: "b2:a1  C3", type: "whole", operator: "lessThan", formula1: "=10" },
+    { ref: "D1", type: "list", formula1: listFormula(["a", "b"]) },
+  );
+  const back = (await read(await write(wb))).sheet(0)!;
+  assert.deepEqual(back.validations, [
+    { ref: "A1:B2 C3", type: "whole", operator: "lessThan", formula1: "10" },
+    { ref: "D1", type: "list", formula1: '"a,b"' },
+  ]);
+});
+
+test("we read the Excel 2010 extLst copy of data validations", async () => {
+  const wb = new Workbook();
+  wb.addSheet("S").set("A1", 1);
+  wb.addSheet("Lists");
+  const files = await readZip(await write(wb));
+  const path = "xl/worksheets/sheet1.xml";
+  const ext =
+    '<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">' +
+    '<x14:dataValidations count="1" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">' +
+    '<x14:dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1">' +
+    "<x14:formula1><xm:f>Lists!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>B2:B9 D1</xm:sqref>" +
+    "</x14:dataValidation></x14:dataValidations></ext></extLst>";
+  const xml = new TextDecoder().decode(files.get(path)!).replace("</worksheet>", ext + "</worksheet>");
+  files.set(path, new TextEncoder().encode(xml));
+  const { writeZip } = await import("../src/zip.js");
+  const patched = await writeZip([...files].map(([name, data]) => ({ name, data })));
+  assert.deepEqual((await read(patched)).sheet("S")!.validations, [
+    { ref: "B2:B9 D1", type: "list", formula1: "Lists!$A$1:$A$3", allowBlank: true, showInputMessage: true, showErrorMessage: true },
+  ]);
 });

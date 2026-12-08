@@ -1,5 +1,5 @@
-import { CellError, type Cell, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
-import { encodeAddress } from "./address.js";
+import { CellError, type Cell, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
+import { decodeRange, encodeAddress, encodeRange } from "./address.js";
 import { escapeAttr, escapeText } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
@@ -169,6 +169,54 @@ function sheetViewsXml(ws: Worksheet): string {
   );
 }
 
+const VALIDATION_TYPES = new Set(["any", "list", "whole", "decimal", "date", "time", "textLength", "custom"]);
+const OPERATORS = new Set(["between", "notBetween", "equal", "notEqual", "lessThan", "lessThanOrEqual", "greaterThan", "greaterThanOrEqual"]);
+const ERROR_STYLES = new Set(["stop", "warning", "information"]);
+
+/** "A1:A5  c2" → "A1:A5 C2"; throws on a bad range. */
+function normaliseSqref(ref: string): string {
+  const parts = ref.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) throw new Error("empty range");
+  return parts.map((p) => encodeRange(decodeRange(p))).join(" ");
+}
+
+function validationXml(ws: Worksheet, v: DataValidation): string {
+  let sqref: string;
+  try {
+    sqref = normaliseSqref(v.ref);
+  } catch (e) {
+    throw new Error(`${ws.name}: bad data validation range "${v.ref}": ${(e as Error).message}`);
+  }
+  const where = `${ws.name}!${sqref} data validation`;
+  if (!VALIDATION_TYPES.has(v.type)) throw new Error(`${where}: unknown type "${v.type}"`);
+  if (v.operator !== undefined && !OPERATORS.has(v.operator)) throw new Error(`${where}: unknown operator "${v.operator}"`);
+  if (v.errorStyle !== undefined && !ERROR_STYLES.has(v.errorStyle)) throw new Error(`${where}: unknown errorStyle "${v.errorStyle}"`);
+  const f1 = v.formula1?.replace(/^=/, "");
+  const f2 = v.formula2?.replace(/^=/, "");
+  if (v.type !== "any" && !f1) throw new Error(`${where}: formula1 is required for type ${v.type}`);
+  const compares = !["any", "list", "custom"].includes(v.type);
+  if (compares && (v.operator ?? "between").endsWith("etween") && !f2) throw new Error(`${where}: formula2 is required for ${v.operator ?? "between"}`);
+  for (const [k, max] of [["promptTitle", 32], ["errorTitle", 32], ["prompt", 255], ["error", 255]] as const) {
+    const s = v[k];
+    if (s !== undefined && s.length > max) throw new Error(`${where}: ${k} longer than ${max} characters`);
+  }
+  if (f1 !== undefined && f1.length > 255) throw new Error(`${where}: formula1 longer than 255 characters`);
+  let a = "";
+  if (v.type !== "any") a += ` type="${v.type}"`;
+  if (v.errorStyle !== undefined && v.errorStyle !== "stop") a += ` errorStyle="${v.errorStyle}"`;
+  if (v.operator !== undefined && v.operator !== "between" && compares) a += ` operator="${v.operator}"`;
+  if (v.allowBlank) a += ` allowBlank="1"`;
+  if (v.hideDropDown) a += ` showDropDown="1"`;
+  if (v.showInputMessage) a += ` showInputMessage="1"`;
+  if (v.showErrorMessage) a += ` showErrorMessage="1"`;
+  for (const k of ["errorTitle", "error", "promptTitle", "prompt"] as const) if (v[k] !== undefined) a += ` ${k}="${escapeAttr(v[k]!)}"`;
+  a += ` sqref="${sqref}"`;
+  let inner = "";
+  if (f1 !== undefined && v.type !== "any") inner += `<formula1>${escapeText(f1)}</formula1>`;
+  if (f2 !== undefined && compares) inner += `<formula2>${escapeText(f2)}</formula2>`;
+  return inner ? `<dataValidation${a}>${inner}</dataValidation>` : `<dataValidation${a}/>`;
+}
+
 function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean): SheetOut {
   const parts: string[] = [];
   const links: string[] = [];
@@ -202,6 +250,9 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
     colsXml(ws) +
     `<sheetData>${parts.join("")}</sheetData>` +
     merges +
+    (ws.validations.length
+      ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
+      : "") +
     (hyperlinks.length ? `<hyperlinks>${hyperlinks.join("")}</hyperlinks>` : "") +
     `</worksheet>`;
   return { xml, links };

@@ -1,4 +1,4 @@
-import { CellError, Workbook, type CellValue, type DefinedName, type Worksheet } from "./workbook.js";
+import { CellError, Workbook, type CellValue, type DataValidation, type DefinedName, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
 import { attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { readStyleSheet, type Style } from "./styles.js";
@@ -195,4 +195,55 @@ function readLayout(doc: XmlElement, ws: Worksheet) {
   }
   const mc = kid(doc, "mergeCells");
   for (const m of mc ? kids(mc, "mergeCell") : []) if (m.attrs.ref) ws.merges.push(encodeRange(decodeRange(m.attrs.ref)));
+  readValidations(doc, ws);
+}
+
+/**
+ * <dataValidations>, plus the Excel 2010 copy in <extLst> (<x14:dataValidation>) that Excel uses
+ * for lists that point at another sheet. There formulas sit in <xm:f> and the range in <xm:sqref>.
+ */
+function readValidations(doc: XmlElement, ws: Worksheet) {
+  const els: XmlElement[] = [];
+  const main = kid(doc, "dataValidations");
+  if (main) els.push(...kids(main, "dataValidation"));
+  const ext = kid(doc, "extLst");
+  for (const e of ext ? kids(ext, "ext") : []) {
+    const dvs = kid(e, "dataValidations");
+    if (dvs) els.push(...kids(dvs, "dataValidation"));
+  }
+  for (const d of els) {
+    const sqEl = kid(d, "sqref");
+    const ref = d.attrs.sqref ?? (sqEl ? text(sqEl) : "");
+    if (!ref.trim()) continue;
+    // text() also covers the extLst form, where the formula sits one level down in <xm:f>.
+    const formula = (name: string) => {
+      const f = kid(d, name);
+      return f ? text(f) : undefined;
+    };
+    const type = (d.attrs.type ?? "none") as ValidationType | "none";
+    const v: DataValidation = { ref: ref.trim().split(/\s+/).map((p) => tryRange(p)).join(" "), type: type === "none" ? "any" : type };
+    if (d.attrs.operator !== undefined && d.attrs.operator !== "between") v.operator = d.attrs.operator as ValidationOperator;
+    const f1 = formula("formula1"), f2 = formula("formula2");
+    if (f1 !== undefined) v.formula1 = f1;
+    if (f2 !== undefined) v.formula2 = f2;
+    if (bool(d.attrs.allowBlank)) v.allowBlank = true;
+    if (bool(d.attrs.showDropDown)) v.hideDropDown = true;
+    if (bool(d.attrs.showInputMessage)) v.showInputMessage = true;
+    if (d.attrs.promptTitle !== undefined) v.promptTitle = d.attrs.promptTitle;
+    if (d.attrs.prompt !== undefined) v.prompt = d.attrs.prompt;
+    if (bool(d.attrs.showErrorMessage)) v.showErrorMessage = true;
+    if (d.attrs.errorStyle === "warning" || d.attrs.errorStyle === "information") v.errorStyle = d.attrs.errorStyle;
+    if (d.attrs.errorTitle !== undefined) v.errorTitle = d.attrs.errorTitle;
+    if (d.attrs.error !== undefined) v.error = d.attrs.error;
+    ws.validations.push(v);
+  }
+}
+
+/** Normalise a range if we understand it; otherwise keep it as written. */
+function tryRange(p: string): string {
+  try {
+    return encodeRange(decodeRange(p));
+  } catch {
+    return p;
+  }
 }

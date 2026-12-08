@@ -50,6 +50,22 @@ ws.cell("A3").hyperlink = "#Summary!B2"; // a place in the workbook
 wb.names.push({ name: "Rate", ref: "0.08" }, { name: "Total", ref: "Sales!$B$2:$B$9" });
 ```
 
+### Data validation
+
+```ts
+import { listFormula } from "sheetcraft";
+
+ws.validations.push(
+  { ref: "C2:C100", type: "list", formula1: listFormula(["Open", "Done"]) }, // drop-down
+  { ref: "D2:D100", type: "list", formula1: "Lists!$A$1:$A$20" },          // items from cells
+  { ref: "E2:E100", type: "whole", formula1: "1", formula2: "10",           // between 1 and 10
+    showErrorMessage: true, errorTitle: "Quantity", error: "Enter 1 to 10" },
+  { ref: "F2", type: "date", operator: "greaterThan", formula1: "DATE(2026,1,1)" },
+);
+```
+
+Formulas are written without "=". Writing checks the rule and throws on a bad range, a missing formula, or text longer than Excel accepts.
+
 ## Supported so far
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
@@ -58,7 +74,9 @@ Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
 
 Layout: merged cells, column widths and hidden columns, row heights and hidden rows, frozen panes, hyperlinks (web, mail and inside the workbook), defined names (workbook and sheet scope).
 
-Planned: comments, data validation, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
+Data validation: lists, whole and decimal numbers, dates, times, text length, custom formulas, input and error messages. Reads the Excel 2010 form used for lists on another sheet.
+
+Planned: comments, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
 
 ## Development
 

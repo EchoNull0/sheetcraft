@@ -50,6 +50,64 @@ export interface RowInfo {
   hidden?: boolean;
 }
 
+export type ValidationType = "any" | "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom";
+export type ValidationOperator =
+  | "between"
+  | "notBetween"
+  | "equal"
+  | "notEqual"
+  | "lessThan"
+  | "lessThanOrEqual"
+  | "greaterThan"
+  | "greaterThanOrEqual";
+
+/**
+ * A data validation rule (Data ▸ Data Validation in Excel).
+ *
+ * Formulas are written without "=". A fixed list is a quoted, comma-separated string:
+ * `formula1: '"Yes,No"'` (see listFormula()); a list from cells is a range: `"$D$1:$D$5"`.
+ * Dates and times are serial numbers or formulas such as `"DATE(2026,1,1)"`.
+ */
+export interface DataValidation {
+  /** Cells it applies to: one or more ranges separated by spaces, "A2:A100 C2". */
+  ref: string;
+  /** "any" only shows the input message and checks nothing. */
+  type: ValidationType;
+  /** Comparison for whole, decimal, date, time and textLength. Undefined means "between". */
+  operator?: ValidationOperator;
+  formula1?: string;
+  /** Upper bound for between and notBetween. */
+  formula2?: string;
+  /** Empty cells pass. */
+  allowBlank?: boolean;
+  /** Hide the in-cell drop-down arrow of a list. (The file stores this as showDropDown, with the meaning reversed.) */
+  hideDropDown?: boolean;
+  showInputMessage?: boolean;
+  /** Input message title, up to 32 characters. */
+  promptTitle?: string;
+  /** Input message, up to 255 characters. */
+  prompt?: string;
+  showErrorMessage?: boolean;
+  /** Undefined means "stop" (reject the value). */
+  errorStyle?: "stop" | "warning" | "information";
+  /** Error title, up to 32 characters. */
+  errorTitle?: string;
+  /** Error message, up to 255 characters. */
+  error?: string;
+}
+
+/**
+ * The formula1 for a fixed drop-down list: `listFormula(["Yes", "No"])` → `"Yes,No"` (with the quotes).
+ * Excel has no way to put a comma inside an item, and the whole list must fit in 255 characters.
+ */
+export function listFormula(items: string[]): string {
+  if (!items.length) throw new Error("a list needs at least one item");
+  for (const s of items) if (s.includes(",")) throw new Error(`list items cannot contain commas: "${s}"`);
+  const f = `"${items.join(",").replace(/"/g, '""')}"`;
+  if (f.length > 257) throw new Error("list longer than 255 characters; put the items in cells and use a range");
+  return f;
+}
+
 /** Frozen rows at the top and columns at the left. */
 export interface Freeze {
   rows: number;
@@ -67,6 +125,8 @@ export class Worksheet {
   readonly rows = new Map<number, RowInfo>();
   /** Frozen panes, e.g. { rows: 1, cols: 0 } keeps the header row in view. */
   freeze?: Freeze;
+  /** Data validation rules, checked when the file is written. */
+  readonly validations: DataValidation[] = [];
 
   constructor(public name: string) {
     validateSheetName(name);
