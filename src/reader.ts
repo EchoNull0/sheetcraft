@@ -6,7 +6,8 @@ import { decodeAddress, decodeRange, encodeRange } from "./address.js";
 import { readZip } from "./zip.js";
 import { palettes, readIndexedColors, readThemeColors, type Palette } from "./color.js";
 import { readConditionalFormats, readDxf, type CfStyle } from "./cf.js";
-import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Rel } from "./carry.js";
+import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Pkg, type Rel } from "./carry.js";
+import { readTables } from "./table.js";
 
 const dec = new TextDecoder();
 /** Characters of sheet XML parsed per step. */
@@ -244,8 +245,19 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     readLayout(doc, ws, ctx);
     for (const n of readNotes(files, commentPaths(rels, has))) ws.cell(n.row, n.col).note = n.note;
     readHyperlinks(doc, rels, ws);
+    sheetTables(wb, ws, doc, rels, pkg, files, true);
   }
   return wb;
+}
+
+/**
+ * The sheet's tables, from parts in `files`. `whole`: the package is all there, so parts a table
+ * links to can be copied when it is written.
+ */
+export function sheetTables(wb: Workbook, ws: Worksheet, doc: XmlElement, rels: Map<string, Rel>, pkg: Pkg, files: Map<string, Uint8Array>, whole: boolean) {
+  ws.tables.length = 0;
+  const file = (p: string) => (files.has(p) ? dec.decode(files.get(p)!) : undefined);
+  ws.tables.push(...readTables(doc, rels, wb, pkg, file, (p) => (whole ? relsFor(files, p) : new Map())));
 }
 
 /** Hyperlinks come after sheetData; they go on the top-left cell of their range, made if needed. */

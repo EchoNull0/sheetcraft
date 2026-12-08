@@ -106,6 +106,23 @@ ws.conditionalFormats.push(
 
 Rule types: `cellIs`, `expression`, `containsText` / `notContainsText` / `beginsWith` / `endsWith`, blanks and errors, `top10`, `aboveAverage`, `duplicateValues` / `uniqueValues`, `timePeriod`, `colorScale`, `dataBar` and `iconSet`. A rule's `style` sets only what changes (font, fill, border, number format); Excel paints a conditional solid fill with `bgColor`, which `cfFill()` sets. Expressions are relative to the top-left cell of the range. Rules are numbered in the order listed unless they have a `priority`. For text, blank and error rules the formula Excel needs is filled in.
 
+### Tables
+
+```ts
+ws.addRow(["Item", "Qty", "Price"]);
+ws.addRow(["pen", 1, 1.5]);
+ws.addRow(["ink", 2, 3]);
+ws.addTable({
+  name: "Orders", ref: "A1:C4", totalsRow: true,
+  columns: [{ name: "Item", totalsRowLabel: "Total" }, { name: "Qty", totalsRowFunction: "sum" }, "Price"],
+});
+// A4 = "Total", B4 = SUBTOTAL(109,Orders[Qty]); TableStyleMedium2 with banded rows, filter buttons on.
+```
+
+`addTable` works like Insert ▸ Table: given column names go into the header cells, and without them the header cells' text becomes the names (empty ones turn into "Column1", …). A totals row gets its labels and `SUBTOTAL` formulas. Options: `headerRow: false`, `autoFilter: false` (no filter buttons), `style` (`{ name: "TableStyleLight9", showRowStripes: true, … }`, or `null` for none), and per column a calculated-column `formula` and a `"custom"` totals formula. Read tables are in `ws.tables`, which you can change; `ws.removeTable(name)` turns one back into plain cells.
+
+Excel insists that a header cell holds its column's name as text. With a header row, the names written are the header cells' text, so renaming a column means changing its header cell; a header cell that is empty or not text is an error when writing. Table names follow the rules of defined names and must be unique in the workbook, tables may not overlap each other or merged cells, and `ref` covers the header and totals rows. Cell formulas in the file use the long form of structured references: `Orders[[#This Row],[Qty]]` for what Excel shows as `[@Qty]`; `structuredRef("Orders", "Unit Price")` quotes a column name.
+
 ### Large files
 
 `WorkbookWriter` writes rows out as you add them, so a sheet of a million rows needs little memory. The file comes out as a stream while it is being made:
@@ -129,7 +146,7 @@ await w.close();
 await saved;
 ```
 
-Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, conditional formats, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`.
+Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, conditional formats, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`. A table can be added, and its range grown, until the sheet is committed, but it must exist before its header row is written out: the column names are taken from the header cells as they go.
 
 Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files past 4 GiB use ZIP64; if a single sheet can pass 4 GiB of XML (tens of millions of cells), pass `zip64: "always"`, since a streamed part has to say it is ZIP64 before its data. Any error stops the writer, and whoever reads `readable` gets it too.
 
@@ -148,7 +165,7 @@ for await (const row of book.rows("Data")) {
 }
 ```
 
-`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, conditional formats, data validation and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
+`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, conditional formats, data validation, tables and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
 
 ## Supported so far
 
@@ -164,13 +181,15 @@ Data validation: lists, whole and decimal numbers, dates, times, text length, cu
 
 Conditional formatting: every rule type of the file format, with its style, color scales, data bars and icon sets.
 
-Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+Tables: name, range, header and totals rows, column names, totals functions and labels, calculated columns, style and banding, filter buttons. Filter and sort settings, area styles and Excel extensions of a read table are kept while its range stays the same; a query table keeps its connection part.
+
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
 Large files: streaming writer (`WorkbookWriter`) and reader (`WorkbookReader`), ZIP64 reading and writing.
 
-Planned: tables, inserting pictures, and an exceljs-compatible layer.
+Planned: inserting pictures, and an exceljs-compatible layer.
 
 ## Development
 

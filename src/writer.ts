@@ -1,12 +1,13 @@
-import { CellError, type Cell, type TextRun, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
+import { CellError, type Cell, type CellValue, type TextRun, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange } from "./address.js";
 import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
 import { conditionalFormatsXml, dxfXml, readDxf, type CfStyle } from "./cf.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
+import { checkTables, columnNames, tableXml, type TableSource } from "./table.js";
 import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, runPropsXml, stableKey, type Font, type NamedStyle, type Style } from "./styles.js";
 import {
-  BOOK_ORDER, PartCopier, RelMap, SHEET_ORDER, STYLE_ORDER, bookSources, carriedXml, escA, nsOf, relType, relative, rootAttrs, serialize, sheetSources,
+  BOOK_ORDER, PartCopier, RelMap, SHEET_ORDER, STYLE_ORDER, bookSources, carriedXml, escA, nsOf, relType, relative, relsPath, rootAttrs, serialize, sheetSources,
   type BookSource, type Carried, type SheetSource,
 } from "./carry.js";
 
@@ -410,9 +411,12 @@ export const SHEET_DATA = "\u0000";
  */
 export function sheetFrame(
   ws: Worksheet,
-  o: { src?: SheetSource; styles: StyleTable; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number },
+  o: { src?: SheetSource; styles: StyleTable; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number; tables?: number },
 ): { xml: string; kept?: RelMap } {
   const { src } = o;
+  // Relationship ids: links, then the notes' two, then tables, then kept parts.
+  const tableBase = o.links + (o.notes ? 2 : 0);
+  const tables = o.tables ?? 0;
   const gen: Record<string, string> = {
     dimension: o.dimension ? `<dimension ref="${o.dimension}"/>` : "",
     sheetViews: sheetViewsXml(ws, src),
@@ -428,11 +432,14 @@ export function sheetFrame(
       : "",
     hyperlinks: o.hyperlinks ? `<hyperlinks>${o.hyperlinks}</hyperlinks>` : "",
     legacyDrawing: o.notes ? `<legacyDrawing r:id="rId${o.links + 2}"/>` : "",
+    tableParts: tables
+      ? `<tableParts count="${tables}">${Array.from({ length: tables }, (_, j) => `<tablePart r:id="rId${tableBase + j + 1}"/>`).join("")}</tableParts>`
+      : "",
   };
   let kept: RelMap | undefined;
   let keptXml = new Map<number, string>();
   if (src) {
-    kept = new RelMap(src.pkg, src.rels, o.links + (o.notes ? 2 : 0) + 1);
+    kept = new RelMap(src.pkg, src.rels, tableBase + tables + 1);
     // The source's VML drawing holds its note boxes; we draw ours. Without notes it may hold form controls: keep it.
     const carried = src.carried.filter(
       (c) => c.el.name !== "sheetFormatPr" && !(c.el.name === "legacyDrawing" && (o.notes || src.hadNotes)),
@@ -452,7 +459,9 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   const links: string[] = [];
   const hyperlinks = all.map((c) => hyperlinkXml(ws, c, links)).join("");
   const notes = all.filter((c) => c.note !== undefined);
-  const { xml, kept } = sheetFrame(ws, { src: sheetSources.get(ws), styles, dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0 });
+  const { xml, kept } = sheetFrame(ws, {
+    src: sheetSources.get(ws), styles, dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0, tables: ws.tables.length,
+  });
   // A function replacement, so "$" in the rows is not read as a pattern.
   return { xml: xml.replace(SHEET_DATA, () => rowsXml(ws, all, ws.rows, sst, styles, date1904)), links, notes, kept };
 }
@@ -589,8 +598,30 @@ export function checkSheets(wb: Workbook) {
     if (ws.state !== undefined && ws.state !== "hidden" && ws.state !== "veryHidden") throw new Error(`${ws.name}: bad state "${ws.state}"`);
 }
 
+/** A sheet's tables as parts: their .rels entries in the sheet's relationships, and the parts. */
+export function tableParts(
+  wb: Workbook, ws: Worksheet, firstId: number, counter: { n: number }, headerCell: (row: number, col: number) => CellValue | undefined,
+): { rels: string[]; files: [string, string][]; linked: { path: string; src: TableSource }[] } {
+  const rels: string[] = [];
+  const files: [string, string][] = [];
+  const linked: { path: string; src: TableSource }[] = [];
+  ws.tables.forEach((t, j) => {
+    const k = ++counter.n;
+    const path = `xl/tables/table${k}.xml`;
+    const { xml, src } = tableXml(ws, t, k, columnNames(ws, t, headerCell), wb);
+    rels.push(`<Relationship Id="rId${firstId + j}" Type="${REL}/table" Target="../tables/table${k}.xml"/>`);
+    files.push([path, xml]);
+    if (src) linked.push({ path, src });
+  });
+  return { rels, files, linked };
+}
+
 export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   checkSheets(wb);
+  checkTables(wb);
+  const tableCount = { n: 0 };
+  const tablePaths: string[] = [];
+  const linkedTables: { path: string; src: TableSource }[] = [];
   const book = bookSources.get(wb);
   const sst = new SharedStrings();
   const styles = new StyleTable(wb.defaultFont ?? DEFAULT_FONT, book?.styles, wb.cellStyles);
@@ -619,6 +650,11 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       );
       sheetFiles.push([`xl/comments${i + 1}.xml`, commentsXml(ws, notes)], [`xl/drawings/vmlDrawing${i + 1}.vml`, notesVml(i, notes)]);
     }
+    const tp = tableParts(wb, ws, rels.length + 1, tableCount, (r, c) => ws.getCell(r, c)?.value);
+    rels.push(...tp.rels);
+    sheetFiles.push(...tp.files);
+    tablePaths.push(...tp.files.map(([p]) => p));
+    linkedTables.push(...tp.linked);
     // Kept relationships are added once the parts they point at have been copied (below).
     if (kept?.used.length) sheetKept.push({ path, kept, rels });
     else if (rels.length) sheetFiles.push([`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, relsXml(rels)]);
@@ -643,9 +679,16 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     ["[Content_Types].xml", "_rels/.rels", "docProps/app.xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml", "xl/sharedStrings.xml"]
       .concat(hasCore ? [] : ["docProps/core.xml"])
       .concat(sheetFiles.map(([p]) => p), sheetKept.map(({ path }) => path.replace("worksheets/", "worksheets/_rels/") + ".rels"))
+      .concat(linkedTables.map(({ path }) => relsPath(path)))
       .map((p) => p.toLowerCase()),
   );
   const copier = new PartCopier(reserved);
+  // Parts a table links to (a query table) are copied; the table's own .rels is ours.
+  for (const { path, src } of linkedTables) {
+    const map = new RelMap(src.pkg, src.rels, 1);
+    for (const id of src.rels.keys()) map.keep(id);
+    sheetFiles.push([relsPath(path), relsXml(copier.relsXml(path, map))]);
+  }
   for (const { path, kept, rels } of sheetKept) sheetFiles.push([path.replace("worksheets/", "worksheets/_rels/") + ".rels", relsXml(rels.concat(copier.relsXml(path, kept)))]);
   const chartPaths = new Map<number, string>();
   for (const [i, src] of chartsheets) {
@@ -660,6 +703,7 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       book,
       sst: sst.list.length > 0,
       noteSheets,
+      tables: tablePaths,
       chartsheets: (i) => chartsheets.has(i),
       chartPath: (i) => chartPaths.get(i),
       contentTypes: (defaults) => copier.contentTypes(defaults),
@@ -683,6 +727,8 @@ export interface BookParts {
   sst: boolean;
   /** 1-based numbers of the sheets that have notes. */
   noteSheets: number[];
+  /** Paths of the table parts. */
+  tables?: string[];
   chartsheets?: (i: number) => boolean;
   chartPath?: (i: number) => string | undefined;
   /** Content types of copied parts; may add Default entries. */
@@ -720,6 +766,7 @@ export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
     `<Override PartName="/xl/workbook.xml" ContentType="${CT}.spreadsheetml.sheet.main+xml"/>` +
     sheetOverrides +
     noteSheets.map((k) => `<Override PartName="/xl/comments${k}.xml" ContentType="${CT}.spreadsheetml.comments+xml"/>`).join("") +
+    (o.tables ?? []).map((p) => `<Override PartName="/${p}" ContentType="${CT}.spreadsheetml.table+xml"/>`).join("") +
     `<Override PartName="/xl/styles.xml" ContentType="${CT}.spreadsheetml.styles+xml"/>` +
     (sst ? `<Override PartName="/xl/sharedStrings.xml" ContentType="${CT}.spreadsheetml.sharedStrings+xml"/>` : "") +
     (hasCore ? "" : `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>`) +

@@ -6,6 +6,7 @@ export { Workbook, Worksheet, Cell, CellError, listFormula, type Note, type Text
 export { encodeAddress, decodeAddress, encodeRange, decodeRange, colToName, nameToCol, type Range } from "./address.js";
 export type { Style, Font, Fill, PatternFill, GradientFill, GradientStop, PatternType, Border, BorderSide, BorderLineStyle, Alignment, Protection, Color, UnderlineStyle, NamedStyle } from "./styles.js";
 export { cfFill, type ConditionalFormat, type CfRule, type CfRuleType, type CfOperator, type CfStyle, type CfPatternFill, type CfValue, type ColorScale, type DataBar, type IconSet, type TimePeriod } from "./cf.js";
+export { structuredRef, type Table, type TableColumn, type TableStyle, type TableOptions, type TotalsFunction } from "./table.js";
 export { WorkbookWriter, SheetWriter, type WorkbookWriterOptions, type SheetWriterOptions } from "./stream.js";
 export { WorkbookReader, type RowData, type ReadSource } from "./readstream.js";
 export type { ByteSource } from "./zip.js";

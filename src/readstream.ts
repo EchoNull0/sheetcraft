@@ -4,8 +4,9 @@ import { Cell, type CellValue, type RowInfo, type Workbook } from "./workbook.js
 import { blobSource, bytesSource, entryChunks, readCentral, readEntry, type ByteSource, type ZipFileInfo } from "./zip.js";
 import { XmlParser, type XmlElement } from "./xml.js";
 import { relsFor } from "./carry.js";
+import { tablePaths } from "./table.js";
 import {
-  bookPartPaths, commentPaths, readBookInfo, readHyperlinks, readLayout, readNotes, readRow, workbookPath, worksheetPath,
+  bookPartPaths, commentPaths, readBookInfo, readHyperlinks, readLayout, readNotes, readRow, sheetTables, workbookPath, worksheetPath,
   type CellContext, type SheetPart,
 } from "./reader.js";
 import type { Note } from "./workbook.js";
@@ -36,7 +37,7 @@ export type ReadSource = Uint8Array | ArrayBuffer | Blob | ByteSource;
  *
  * In a browser, pass the File from an <input>. `workbook` holds the settings, cell styles, defined
  * names and the sheets (without cells). Things stored after the rows (merged cells, data
- * validation, links) and the column settings are put on `workbook.sheet(name)` when its rows()
+ * validation, links, tables) and the column settings are put on `workbook.sheet(name)` when its rows()
  * has run to the end; links become cells there.
  */
 export class WorkbookReader {
@@ -170,6 +171,12 @@ export class WorkbookReader {
     for (const c of ws.cells()) ws.deleteCell(c.address);
     readLayout(doc, ws, ctx);
     readHyperlinks(doc, rels, ws);
+    const tableFiles = new Map<string, Uint8Array>();
+    for (const p of tablePaths(rels)) {
+      const e = this.entries.get(p);
+      if (e) tableFiles.set(p, await readEntry(this.src, e));
+    }
+    sheetTables(this.workbook, ws, doc, rels, { files: tableFiles, defaults: new Map(), overrides: new Map() }, tableFiles, false);
   }
 }
 

@@ -182,7 +182,7 @@ export const SHEET_ORDER = [
   "legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts",
   "extLst",
 ];
-const SHEET_MODELLED = new Set(["dimension", "sheetViews", "cols", "sheetData", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks"]);
+const SHEET_MODELLED = new Set(["dimension", "sheetViews", "cols", "sheetData", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks", "tableParts"]);
 
 // CT_Workbook child order (18.2.27).
 export const BOOK_ORDER = [

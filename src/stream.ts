@@ -4,8 +4,10 @@ import { ZipWriter } from "./zip.js";
 import { DEFAULT_FONT } from "./styles.js";
 import { escapeAttr } from "./xml.js";
 import {
-  REL, SHEET_DATA, SharedStrings, StyleTable, bookFiles, checkSheets, commentsXml, hyperlinkXml, notesVml, relsXml, rowsXml, sheetFrame,
+  REL, SHEET_DATA, SharedStrings, StyleTable, bookFiles, checkSheets, commentsXml, hyperlinkXml, notesVml, relsXml, rowsXml, sheetFrame, tableParts,
 } from "./writer.js";
+import { checkSheetTables } from "./table.js";
+import { decodeRange } from "./address.js";
 
 export interface WorkbookWriterOptions {
   /**
@@ -36,6 +38,12 @@ interface Shared {
   sst: SharedStrings | null;
   styles: StyleTable;
   date1904: boolean;
+  wb: Workbook;
+  /** Table names used so far (lower case), and how many tables were written. */
+  tableNames: Set<string>;
+  tableCount: { n: number };
+  tablePaths: string[];
+  definedNames(): Set<string>;
   committed(index: number, notes: boolean): void;
   fail(e: unknown): unknown;
 }
@@ -115,6 +123,11 @@ export class WorkbookWriter {
           sst: this.#sst,
           styles: new StyleTable(wb.defaultFont ?? DEFAULT_FONT, undefined, wb.cellStyles),
           date1904: wb.date1904,
+          wb,
+          tableNames: new Set(),
+          tableCount: { n: 0 },
+          tablePaths: [],
+          definedNames: () => new Set(wb.names.map((n) => n.name.toLowerCase())),
           committed: (i, notes) => {
             if (notes) this.#noteSheets.push(i + 1);
             this.#current = undefined;
@@ -148,7 +161,8 @@ export class WorkbookWriter {
         throw new Error("date1904, defaultFont and cellStyles must be set before the first sheet is added");
       const shared = this.#shared!;
       const sst = shared.sst?.list.length ? shared.sst : null;
-      const files = bookFiles(wb, { sst: !!sst, noteSheets: this.#noteSheets });
+      for (const n of shared.definedNames()) if (shared.tableNames.has(n)) throw new Error(`defined name "${n}" is also a table name`);
+      const files = bookFiles(wb, { sst: !!sst, noteSheets: this.#noteSheets, tables: shared.tablePaths });
       files.push(["xl/styles.xml", shared.styles.toXml()]);
       if (sst) files.push(["xl/sharedStrings.xml", sst.toXml()]);
       for (const [name, xml] of files) await this.#zip.add(name, enc.encode(xml));
@@ -183,6 +197,8 @@ export class SheetWriter {
   readonly #links: string[] = [];
   readonly #hyperlinks: string[] = [];
   readonly #notes: Cell[] = [];
+  /** Header cell values of the sheet's tables, kept as their rows go out: the column names come from them. */
+  readonly #headers = new Map<number, CellValue>();
   #committed = false;
 
   /** @internal Use WorkbookWriter.addSheet(). */
@@ -241,7 +257,10 @@ export class SheetWriter {
     try {
       const notes = this.#notes;
       const links = this.#links;
-      const { xml } = sheetFrame(ws, { styles: ctx.styles, hyperlinks: this.#hyperlinks.join(""), links: links.length, notes: notes.length > 0, rowDepth: this.#rowDepth });
+      checkSheetTables(ws, ctx.tableNames, ctx.definedNames());
+      const { xml } = sheetFrame(ws, {
+        styles: ctx.styles, hyperlinks: this.#hyperlinks.join(""), links: links.length, notes: notes.length > 0, rowDepth: this.#rowDepth, tables: ws.tables.length,
+      });
       const at = xml.indexOf(SHEET_DATA);
       if (xml.slice(0, at) !== this.#head)
         throw new Error(`${ws.name}: column settings, frozen panes and column groups must be set before the first row is written`);
@@ -256,6 +275,12 @@ export class SheetWriter {
         );
         await ctx.zip.add(`xl/comments${k}.xml`, enc.encode(commentsXml(ws, notes)));
         await ctx.zip.add(`xl/drawings/vmlDrawing${k}.vml`, enc.encode(notesVml(this.#index, notes)));
+      }
+      const tp = tableParts(ctx.wb, ws, rels.length + 1, ctx.tableCount, (r, c) => this.#headers.get(r * 16385 + c));
+      rels.push(...tp.rels);
+      for (const [path, xml] of tp.files) {
+        await ctx.zip.add(path, enc.encode(xml));
+        ctx.tablePaths.push(path);
       }
       if (rels.length) await ctx.zip.add(`xl/worksheets/_rels/sheet${k}.xml.rels`, enc.encode(relsXml(rels)));
       ctx.committed(this.#index, notes.length > 0);
@@ -293,7 +318,9 @@ export class SheetWriter {
           throw new Error(`${ws.name}: row ${n} is at group level ${r.outlineLevel}; pass { rowOutlineDepth: ${r.outlineLevel} } to addSheet()`);
       }
       if (first <= this.#written) throw new Error(`${ws.name}: row ${first} changed after it was written; rows are written in order`);
+      const heads = ws.tables.filter((t) => t.headerRow !== false).map((t) => decodeRange(t.ref));
       for (const c of cells) {
+        if (heads.some((h) => h.top === c.row && c.col >= h.left && c.col <= h.right)) this.#headers.set(c.row * 16385 + c.col, c.value);
         const h = hyperlinkXml(ws, c, this.#links);
         if (h) this.#hyperlinks.push(h);
         if (c.note !== undefined) this.#notes.push(c);

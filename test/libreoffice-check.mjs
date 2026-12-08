@@ -127,6 +127,40 @@ if (!ok) {
 }
 console.log("LibreOffice read the file as expected");
 
+// Tables: LibreOffice must resolve the structured references (Orders[Qty]) to compute the
+// formulas, and keep the table when it saves the file again.
+{
+  const twb = new Workbook();
+  const ts = twb.addSheet("Tbl");
+  ts.addRow(["Item", "Qty", "Price", "Amount"]);
+  [["pen", 1, 1.5], ["ink", 2, 3], ["pad", 3, 4.5]].forEach((r, i) => {
+    ts.addRow(r);
+    ts.cell(i + 2, 4).formula = "Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]";
+  });
+  ts.addTable({
+    name: "Orders", ref: "A1:D5", totalsRow: true,
+    columns: [{ name: "Item", totalsRowLabel: "Total" }, { name: "Qty", totalsRowFunction: "sum" }, "Price", { name: "Amount", totalsRowFunction: "custom", totalsRowFormula: "SUM(Orders[Amount])" }],
+  });
+  const tf = join(dir, "table.xlsx");
+  writeFileSync(tf, await write(twb));
+  execFileSync("soffice", ["--headless", "--convert-to", "csv:Text - txt - csv (StarCalc):44,34,76", "--outdir", dir, tf], { stdio: "inherit" });
+  const tcsv = readFileSync(join(dir, "table.csv"), "utf8").trim().split(/\r?\n/);
+  const want = ["Item,Qty,Price,Amount", "pen,1,1.5,1.5", "ink,2,3,6", "pad,3,4.5,13.5", "Total,6,,21"];
+  if (JSON.stringify(tcsv) !== JSON.stringify(want)) {
+    console.error("table CSV:", JSON.stringify(tcsv), "expected", JSON.stringify(want));
+    process.exit(1);
+  }
+  const tout = join(dir, "table-resaved");
+  execFileSync("soffice", ["--headless", "--convert-to", "xlsx", "--outdir", tout, tf], { stdio: "inherit" });
+  const tback = (await read(readFileSync(join(tout, "table.xlsx")))).sheet("Tbl");
+  const t = tback.tables[0];
+  if (!t || t.name !== "Orders" || t.ref !== "A1:D5" || !t.totalsRow || t.columns.map((c) => c.name).join() !== "Item,Qty,Price,Amount") {
+    console.error("table after LibreOffice re-save:", JSON.stringify(tback.tables));
+    process.exit(1);
+  }
+  console.log("LibreOffice computed the table formulas and kept the table:", JSON.stringify(t.columns));
+}
+
 // Lossless round trip: an openpyxl file with charts, a picture and a table, read and written by us,
 // must still open in LibreOffice with its charts and values.
 const PY = process.env.SHEETCRAFT_PYTHON;

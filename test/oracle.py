@@ -8,6 +8,8 @@
   oracle.py makeruns SPEC OUT build an xlsx with rich-text cells
   oracle.py cf FILE           print conditional formats in sheetcraft's shape
   oracle.py makecf OUT        build an xlsx with one conditional format of each kind
+  oracle.py tables FILE       print tables in sheetcraft's shape
+  oracle.py maketables OUT    build an xlsx with tables of each kind
 """
 import datetime as dt
 import json
@@ -569,7 +571,97 @@ def make_cf(out):
     wb.save(out)
 
 
+def tables_out(path):
+    wb = openpyxl.load_workbook(path)
+    out = {}
+    for ws in wb.worksheets:
+        lst = []
+        for t in ws.tables.values():
+            o = {"name": t.displayName, "ref": t.ref, "columns": []}
+            if t.headerRowCount == 0:
+                o["headerRow"] = False
+            if t.totalsRowCount:
+                o["totalsRow"] = True
+            if t.headerRowCount != 0 and t.autoFilter is None:
+                o["autoFilter"] = False
+            if t.comment is not None:
+                o["comment"] = t.comment
+            for c in t.tableColumns:
+                col = {"name": c.name}
+                if c.calculatedColumnFormula is not None:
+                    col["formula"] = c.calculatedColumnFormula.attr_text
+                if c.totalsRowFunction is not None:
+                    col["totalsRowFunction"] = c.totalsRowFunction
+                if c.totalsRowFormula is not None:
+                    col["totalsRowFormula"] = c.totalsRowFormula.attr_text
+                if c.totalsRowLabel is not None:
+                    col["totalsRowLabel"] = c.totalsRowLabel
+                o["columns"].append(col)
+            si = t.tableStyleInfo
+            if si is not None:
+                st = {}
+                if si.name is not None:
+                    st["name"] = si.name
+                for k in ("showFirstColumn", "showLastColumn", "showRowStripes", "showColumnStripes"):
+                    v = getattr(si, k)
+                    if v is not None:
+                        st[k] = bool(v)
+                o["style"] = st
+            if t.autoFilter is not None:
+                o["filterRef"] = t.autoFilter.ref
+            lst.append(o)
+        out[ws.title] = lst
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def make_tables(out):
+    from openpyxl.worksheet.table import Table, TableColumn, TableFormula, TableStyleInfo
+    from openpyxl.worksheet.filters import AutoFilter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sales"
+    ws.append(["Item", "Qty", "Price", "Amount"])
+    for i, name in enumerate(["pen", "ink", "pad"]):
+        r = i + 2
+        ws.append([name, i + 1, 1.5 * (i + 1), f"=Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]"])
+    ws.append(["Total", "=SUBTOTAL(109,Orders[Qty])", None, "=SUM(Orders[Amount])"])
+    t = Table(displayName="Orders", ref="A1:D5", totalsRowCount=1, comment="three orders")
+    t.tableColumns = [
+        TableColumn(id=1, name="Item", totalsRowLabel="Total"),
+        TableColumn(id=2, name="Qty", totalsRowFunction="sum"),
+        TableColumn(id=3, name="Price"),
+        TableColumn(id=4, name="Amount", calculatedColumnFormula=TableFormula(attr_text="Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]"),
+                    totalsRowFunction="custom", totalsRowFormula=TableFormula(attr_text="SUM(Orders[Amount])")),
+    ]
+    t.autoFilter = AutoFilter(ref="A1:D4")
+    t.tableStyleInfo = TableStyleInfo(name="TableStyleLight9", showFirstColumn=True, showLastColumn=False, showRowStripes=False, showColumnStripes=True)
+    ws.add_table(t)
+
+    ws2 = wb.create_sheet("Plain")
+    for r in range(1, 4):
+        ws2.append([r, r * r])
+    t2 = Table(displayName="NoHeader", ref="A1:B3", headerRowCount=0)
+    t2.tableColumns = [TableColumn(id=1, name="Column1"), TableColumn(id=2, name="Column2")]
+    ws2.add_table(t2)
+    ws2["D1"] = "Unit Price"
+    ws2["E1"] = "a#b"
+    ws2["D2"] = 1
+    ws2["E2"] = 2
+    t3 = Table(displayName="Odd_names", ref="D1:E2")
+    t3.tableColumns = [TableColumn(id=1, name="Unit Price"), TableColumn(id=2, name="a#b")]
+    t3.autoFilter = None
+    ws2.add_table(t3)
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "tables":
+        tables_out(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "maketables":
+        make_tables(sys.argv[2])
+        sys.exit()
     if sys.argv[1] == "cf":
         cf_out(sys.argv[2])
         sys.exit()

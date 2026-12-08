@@ -2,6 +2,7 @@ import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rang
 import { deepFreeze, type Color, type Font, type NamedStyle, type Style } from "./styles.js";
 import { palettes, resolveColor } from "./color.js";
 import type { ConditionalFormat } from "./cf.js";
+import { buildTable, type Table, type TableOptions } from "./table.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -202,6 +203,8 @@ export class Worksheet {
   readonly validations: DataValidation[] = [];
   /** Conditional formatting: rules over ranges, checked when the file is written. */
   readonly conditionalFormats: ConditionalFormat[] = [];
+  /** Tables (Insert ▸ Table), checked when the file is written. Add them with addTable(). */
+  readonly tables: Table[] = [];
   /** Hidden from the tab bar; "veryHidden" can only be shown again by a macro. Undefined means visible. */
   state?: "hidden" | "veryHidden";
 
@@ -282,6 +285,22 @@ export class Worksheet {
     for (const m of this.merges)
       if (rangesOverlap(r, decodeRange(m))) throw new Error(`${ref} overlaps merged range ${m}`);
     this.merges.push(encodeRange(r));
+  }
+
+  /**
+   * Turn a range into a table, as Insert ▸ Table does: the header cells get the column names (or
+   * give them, when no names are passed), and a totals row gets its labels and SUBTOTAL formulas.
+   * `ws.addTable({ name: "Sales", ref: "A1:C20", totalsRow: true, columns: ["Item", "Qty", { name: "Amount", totalsRowFunction: "sum" }] })`
+   */
+  addTable(options: TableOptions): Table {
+    return buildTable(this, options);
+  }
+
+  /** Remove the table with this name (case-insensitive); its cells stay. Returns whether one was removed. */
+  removeTable(name: string): boolean {
+    const i = this.tables.findIndex((t) => t.name.toLowerCase() === name.toLowerCase());
+    if (i >= 0) this.tables.splice(i, 1);
+    return i >= 0;
   }
 
   /** Remove the merge that covers the given cell or range; returns whether one was removed. */
