@@ -6,7 +6,7 @@
 
 import * as core from "./index.js";
 import { cellsByRow, validateSheetName } from "./workbook.js";
-import { colToName, decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap } from "./address.js";
+import { colToName, decodeAddress, decodeRange, encodeAddress, encodeRange, MAX_COLS, MAX_ROWS, nameToCol, rangesOverlap } from "./address.js";
 import { translateFormula } from "./formula.js";
 
 // ---------------------------------------------------------------- types, as exceljs names them
@@ -485,6 +485,39 @@ export class Cell {
     else this.sheetcraft.note = { text: typeof n === "string" ? n : n.texts.map((t) => t.text).join("") };
   }
 
+  /** The validation covering this cell; setting one replaces it for this cell only. */
+  get dataValidation(): DataValidation | undefined {
+    return this.worksheet.dataValidations.find(this.address);
+  }
+  set dataValidation(v: DataValidation | undefined) {
+    this.worksheet.dataValidations.add(this.address, v);
+  }
+
+  /** The first workbook-wide name covering this cell; setting it replaces all of the cell's names. */
+  get name(): string | undefined {
+    return this.names[0];
+  }
+  set name(n: string) {
+    this.names = [n];
+  }
+  get names(): string[] {
+    return this.worksheet.workbook.definedNames.getNames(this.#location());
+  }
+  set names(names: string[]) {
+    const dn = this.worksheet.workbook.definedNames;
+    dn.removeAllNames(this.#location());
+    for (const n of names) dn.add(this.#location(), n);
+  }
+  addName(name: string): void {
+    this.worksheet.workbook.definedNames.add(this.#location(), name);
+  }
+  removeName(name: string): void {
+    this.worksheet.workbook.definedNames.remove(this.#location(), name);
+  }
+  #location(): string {
+    return `${quoteSheet(this.worksheet.name)}!${this.address}`;
+  }
+
   get numFmt(): string | undefined {
     return autoDateFmt.has(this.sheetcraft) && this.sheetcraft.numFmt === DATE_FMT ? undefined : this.sheetcraft.numFmt;
   }
@@ -864,6 +897,9 @@ export class Worksheet {
   /** @internal */
   readonly columnStyles = new Map<number, Style>();
 
+  /** Validations by address or range (`cell.dataValidation` for one cell). */
+  readonly dataValidations = new DataValidations(this);
+
   /** @internal */
   constructor(
     readonly workbook: Workbook,
@@ -1071,6 +1107,46 @@ export class Worksheet {
       if (rangesOverlap(r, decodeRange(this.sheetcraft.merges[i]))) this.sheetcraft.merges.splice(i, 1);
   }
 
+  /**
+   * Place an image from workbook.addImage: over a range ("B2:D6"), from a corner to a corner
+   * ({ tl, br, editAs }) or at a corner with a size in pixels ({ tl, ext }). Corners count from 0,
+   * with the fraction into the cell: { col: 1.5, row: 0 } is halfway into B1.
+   */
+  addImage(imageId: number, range: string | ImageRange): void {
+    const data = this.workbook.imageData(imageId);
+    const type = this.workbook.getImage(imageId)!.extension;
+    let anchor: core.PictureAnchor;
+    if (typeof range === "string") {
+      const r = parseArea(range);
+      anchor = { type: "twoCell", from: { col: r.left, row: r.top }, to: { col: r.right + 1, row: r.bottom + 1 }, editAs: "oneCell" };
+    } else {
+      if (range.hyperlinks) throw new TypeError("image hyperlinks are not supported");
+      const tl = new Anchor(this, range.tl);
+      if (range.br) anchor = { type: "twoCell", from: pointOf(tl), to: pointOf(new Anchor(this, range.br)), editAs: range.editAs ?? "oneCell" };
+      else if (range.ext) {
+        anchor = { type: "oneCell", from: pointOf(tl), width: Math.floor(range.ext.width * core.EMU_PER_PIXEL), height: Math.floor(range.ext.height * core.EMU_PER_PIXEL) };
+        if (range.editAs === undefined) unsetEditAs.add(anchor);
+      }
+      else throw new TypeError("an image needs a range, br or ext");
+    }
+    const pic: core.Picture = { data, type, anchor };
+    pictureImage.set(pic, imageId);
+    this.sheetcraft.pictures.push(pic);
+  }
+
+  /** The sheet's images, with their workbook image ids and corners. Pictures placed by absolute position are left out. */
+  getImages(): { type: "image"; imageId: number; range: { tl: Anchor; br?: Anchor; ext?: { width: number; height: number }; editAs?: string } }[] {
+    const out = [];
+    for (const p of this.sheetcraft.pictures) {
+      const a = p.anchor;
+      if (a.type === "absolute") continue;
+      const imageId = this.workbook.imageIdOf(p);
+      if (a.type === "twoCell") out.push({ type: "image" as const, imageId, range: { tl: anchorOf(this, a.from), br: anchorOf(this, a.to), editAs: a.editAs ?? "twoCell" } });
+      else out.push({ type: "image" as const, imageId, range: { tl: anchorOf(this, a.from), ext: { width: a.width / core.EMU_PER_PIXEL, height: a.height / core.EMU_PER_PIXEL }, editAs: unsetEditAs.has(a) ? undefined : "oneCell" } });
+    }
+    return out;
+  }
+
   /** Sheet views; the first one's frozen panes are kept (`{ state: "frozen", xSplit, ySplit }`). */
   get views(): WorksheetView[] {
     const f = this.sheetcraft.freeze;
@@ -1082,6 +1158,432 @@ export class Worksheet {
     this.sheetcraft.freeze = v?.state === "frozen" && (v.xSplit || v.ySplit) ? { rows: v.ySplit ?? 0, cols: v.xSplit ?? 0 } : undefined;
   }
 }
+
+// ---------------------------------------------------------------- sets of cells as rectangles
+
+/** One area: "B2:D5", "B2", "A:C" (whole columns) or "2:4" (whole rows); "$" allowed. */
+function parseArea(s: string): core.Range {
+  const a = s.replace(/\$/g, "");
+  let m = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/.exec(a);
+  if (m) {
+    const [l, r] = [nameToCol(m[1]), nameToCol(m[2])];
+    return { top: 1, bottom: MAX_ROWS, left: Math.min(l, r), right: Math.max(l, r) };
+  }
+  m = /^(\d+):(\d+)$/.exec(a);
+  if (m) {
+    const [t, b] = [Number(m[1]), Number(m[2])];
+    return { top: Math.min(t, b), bottom: Math.max(t, b), left: 1, right: MAX_COLS };
+  }
+  return decodeRange(a);
+}
+const parseAreas = (ref: string): core.Range[] => ref.trim().split(/\s+/).filter(Boolean).map(parseArea);
+const covers = (r: core.Range, row: number, col: number) => row >= r.top && row <= r.bottom && col >= r.left && col <= r.right;
+const contains = (outer: core.Range, inner: core.Range) =>
+  inner.top >= outer.top && inner.bottom <= outer.bottom && inner.left >= outer.left && inner.right <= outer.right;
+
+/** The rectangles with `cut` taken out of them. */
+function subtractArea(rects: core.Range[], cut: core.Range): core.Range[] {
+  const out: core.Range[] = [];
+  for (const r of rects) {
+    if (!rangesOverlap(r, cut)) {
+      out.push(r);
+      continue;
+    }
+    const top = Math.max(r.top, cut.top), bottom = Math.min(r.bottom, cut.bottom);
+    if (r.top < cut.top) out.push({ ...r, bottom: cut.top - 1 });
+    if (r.bottom > cut.bottom) out.push({ ...r, top: cut.bottom + 1 });
+    if (r.left < cut.left) out.push({ top, bottom, left: r.left, right: cut.left - 1 });
+    if (r.right > cut.right) out.push({ top, bottom, left: cut.right + 1, right: r.right });
+  }
+  return out.sort((a, b) => a.top - b.top || a.left - b.left);
+}
+
+/** The rectangles with `add` put in, joining rectangles that line up into one. */
+function addArea(rects: core.Range[], add: core.Range): core.Range[] {
+  const out = [...subtractArea(rects, add), add];
+  for (let joined = true; joined; ) {
+    joined = false;
+    for (let i = 0; i < out.length && !joined; i++)
+      for (let j = i + 1; j < out.length && !joined; j++) {
+        const a = out[i], b = out[j];
+        let u: core.Range | undefined;
+        if (a.left === b.left && a.right === b.right && (a.bottom + 1 === b.top || b.bottom + 1 === a.top))
+          u = { left: a.left, right: a.right, top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom) };
+        else if (a.top === b.top && a.bottom === b.bottom && (a.right + 1 === b.left || b.right + 1 === a.left))
+          u = { top: a.top, bottom: a.bottom, left: Math.min(a.left, b.left), right: Math.max(a.right, b.right) };
+        if (u) {
+          out.splice(j, 1);
+          out[i] = u;
+          joined = true;
+        }
+      }
+  }
+  return out.sort((a, b) => a.top - b.top || a.left - b.left);
+}
+
+/** Deep equality of plain values, as exceljs uses to join alike validations. */
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a).filter((k) => (a as Record<string, unknown>)[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
+  return ka.length === kb.length && ka.every((k) => same((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
+// ---------------------------------------------------------------- data validation
+
+export type DataValidationOperator =
+  | "between" | "notBetween" | "equal" | "notEqual" | "greaterThan" | "lessThan" | "greaterThanOrEqual" | "lessThanOrEqual";
+
+export interface DataValidation {
+  type: "any" | "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom";
+  /** Formulas or values: list items as '"a,b,c"' or a range "$D$1:$D$9", numbers, dates. */
+  formulae?: unknown[];
+  allowBlank?: boolean;
+  operator?: DataValidationOperator;
+  error?: string;
+  errorTitle?: string;
+  errorStyle?: "stop" | "warning" | "information";
+  prompt?: string;
+  promptTitle?: string;
+  showErrorMessage?: boolean;
+  showInputMessage?: boolean;
+}
+
+/** The exceljs-shaped object each sheetcraft validation was made from, given back as set. */
+const validationSource = new WeakMap<core.DataValidation, DataValidation>();
+
+/** Excel's serial number of a date in the 1900 system, as exceljs writes date validations. */
+const dateSerial = (d: Date) => d.getTime() / 86400000 + 25569;
+
+function validationIn(v: DataValidation, ref: string): core.DataValidation {
+  const f = (v.formulae ?? []).map((x) => (v.type === "date" ? String(dateSerial(x instanceof Date ? x : new Date(x as string))) : String(x)));
+  const out: core.DataValidation = { ref, type: v.type ?? "any" };
+  if (f[0] !== undefined) out.formula1 = f[0];
+  if (f[1] !== undefined) out.formula2 = f[1];
+  if (v.operator && v.operator !== "between" && v.type !== "list") out.operator = v.operator;
+  if (v.allowBlank && out.type !== "any") out.allowBlank = true;
+  if (v.showInputMessage) out.showInputMessage = true;
+  if (v.showErrorMessage) out.showErrorMessage = true;
+  if (v.errorStyle && v.errorStyle !== "stop") out.errorStyle = v.errorStyle;
+  for (const k of ["promptTitle", "prompt", "errorTitle", "error"] as const) if (v[k]) out[k] = v[k];
+  return out;
+}
+
+function validationOut(v: core.DataValidation): DataValidation {
+  const known = validationSource.get(v);
+  if (known) return known;
+  const out: DataValidation = { type: v.type };
+  const parse = (s: string): unknown => {
+    switch (v.type) {
+      case "whole":
+      case "textLength": {
+        const n = Number(s);
+        return Number.isInteger(n) ? n : s;
+      }
+      case "decimal": {
+        const n = Number(s);
+        return s.trim() !== "" && Number.isFinite(n) ? n : s;
+      }
+      case "date": {
+        const n = Number(s);
+        return s.trim() !== "" && Number.isFinite(n) ? new Date(Math.round((n - 25569) * 86400000)) : s;
+      }
+      default:
+        return s;
+    }
+  };
+  const formulae = [v.formula1, v.formula2].filter((x): x is string => x !== undefined).map(parse);
+  if (formulae.length) {
+    out.formulae = formulae;
+    if (!["any", "list", "custom"].includes(v.type)) out.operator = v.operator ?? "between";
+  }
+  if (v.type !== "any" && v.allowBlank) out.allowBlank = true;
+  if (v.showInputMessage) out.showInputMessage = true;
+  if (v.showErrorMessage) out.showErrorMessage = true;
+  if (v.errorStyle) out.errorStyle = v.errorStyle;
+  for (const k of ["promptTitle", "prompt", "errorTitle", "error"] as const) if (v[k] !== undefined) out[k] = v[k];
+  return out;
+}
+
+/** A sheet's validations, by address or range, as exceljs's `worksheet.dataValidations`. */
+export class DataValidations {
+  /** @internal */
+  constructor(readonly worksheet: Worksheet) {}
+
+  #list(): core.DataValidation[] {
+    return this.worksheet.sheetcraft.validations;
+  }
+
+  /** Give a cell or range a validation, replacing what it had there; alike validations share one entry. */
+  add(address: string, validation: DataValidation | undefined | null): DataValidation | undefined | null {
+    const area = parseArea(address);
+    this.remove(address);
+    if (!validation) return validation;
+    const list = this.#list();
+    const alike = list.find((v) => same(validationOut(v), validation));
+    if (alike) {
+      const src = validationSource.get(alike);
+      const next = validationIn(validation, refOf(addArea(parseAreas(alike.ref), area)));
+      Object.assign(alike, next);
+      if (src) validationSource.set(alike, src);
+    } else {
+      const v = validationIn(validation, encodeRange(area));
+      validationSource.set(v, validation);
+      list.push(v);
+    }
+    return validation;
+  }
+
+  /** The validation covering a cell (or the whole of a range). */
+  find(address: string): DataValidation | undefined {
+    const area = parseArea(address);
+    const v = this.#list().find((x) => parseAreas(x.ref).some((r) => contains(r, area)));
+    return v && validationOut(v);
+  }
+
+  /** Take a cell or range out of every validation. */
+  remove(address: string): void {
+    const area = parseArea(address);
+    const list = this.#list();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const v = list[i];
+      const areas = parseAreas(v.ref);
+      if (!areas.some((r) => rangesOverlap(r, area))) continue;
+      const left = subtractArea(areas, area);
+      if (left.length) v.ref = refOf(left);
+      else list.splice(i, 1);
+    }
+  }
+
+  /** Validations by address or range, as exceljs reads them (a range written as its cells is given per range here). */
+  get model(): Record<string, DataValidation> {
+    const out: Record<string, DataValidation> = {};
+    for (const v of this.#list()) for (const r of parseAreas(v.ref)) out[encodeRange(r)] = validationOut(v);
+    return out;
+  }
+}
+
+const refOf = (rects: core.Range[]) => rects.map(encodeRange).join(" ");
+
+// ---------------------------------------------------------------- defined names
+
+/** "Sheet1!$A$1:$B$2" or "'My sheet'!A1" → sheet and area. */
+function decodeLocation(loc: string): { sheet: string; area: core.Range } {
+  const i = loc.lastIndexOf("!");
+  if (i < 0) throw new RangeError(`a name's location needs a sheet: "${loc}"`);
+  let sheet = loc.slice(0, i);
+  if (sheet.startsWith("'") && sheet.endsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'");
+  return { sheet, area: parseArea(loc.slice(i + 1)) };
+}
+const quoteSheet = (s: string) => (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(s) && !/^[A-Za-z]{1,3}\d+$/.test(s) ? s : `'${s.replace(/'/g, "''")}'`);
+const absArea = (r: core.Range) => {
+  const a = (row: number, col: number) => `$${colToName(col)}$${row}`;
+  return r.top === r.bottom && r.left === r.right ? a(r.top, r.left) : `${a(r.top, r.left)}:${a(r.bottom, r.right)}`;
+};
+
+/** A name's areas by sheet, when its formula is only cell ranges; undefined for constants and formulas. */
+function nameAreas(ref: string): Map<string, core.Range[]> | undefined {
+  const out = new Map<string, core.Range[]>();
+  // split on commas outside quotes
+  const parts: string[] = [];
+  let cur = "", q = false;
+  for (const ch of ref.replace(/^=/, "")) {
+    if (ch === "'") q = !q;
+    if (ch === "," && !q) {
+      parts.push(cur);
+      cur = "";
+    } else cur += ch;
+  }
+  parts.push(cur);
+  try {
+    for (const p of parts) {
+      const { sheet, area } = decodeLocation(p.trim());
+      out.set(sheet, [...(out.get(sheet) ?? []), area]);
+    }
+  } catch {
+    return undefined;
+  }
+  return out;
+}
+function nameRef(areas: Map<string, core.Range[]>): string {
+  const parts: string[] = [];
+  for (const [sheet, rects] of areas) for (const r of rects) parts.push(`${quoteSheet(sheet)}!${absArea(r)}`);
+  return parts.join(",");
+}
+
+/**
+ * Workbook-wide names of cells and ranges, as exceljs's `workbook.definedNames`. Names local to a
+ * sheet, built-in names (print areas, …) and names of constants or formulas are left alone; use
+ * `workbook.sheetcraft.names` for those.
+ */
+export class DefinedNames {
+  /** @internal */
+  constructor(readonly workbook: Workbook) {}
+
+  #names(): core.DefinedName[] {
+    return this.workbook.sheetcraft.names.filter((n) => n.sheet === undefined && !n.name.startsWith("_xlnm.") && nameAreas(n.ref));
+  }
+  #change(name: string, f: (areas: Map<string, core.Range[]>) => void) {
+    const names = this.workbook.sheetcraft.names;
+    let n = names.find((x) => x.sheet === undefined && x.name.toLowerCase() === name.toLowerCase());
+    const areas = n ? nameAreas(n.ref) : new Map<string, core.Range[]>();
+    if (!areas) throw new Error(`defined name "${name}" is not a range`);
+    f(areas);
+    for (const [s, r] of areas) if (!r.length) areas.delete(s);
+    if (!areas.size) {
+      if (n) names.splice(names.indexOf(n), 1);
+      return;
+    }
+    if (!n) names.push((n = { name, ref: "" }));
+    n.ref = nameRef(areas);
+  }
+
+  /** Name a cell or range: add("Sheet1!$A$1:$B$2", "prices"). */
+  add(location: string, name: string): void {
+    const { sheet, area } = decodeLocation(location);
+    this.#change(name, (m) => m.set(sheet, addArea(m.get(sheet) ?? [], area)));
+  }
+  addEx(location: { sheetName: string; address?: string; row?: number; col?: number }, name: string): void {
+    this.add(`${quoteSheet(location.sheetName)}!${location.address ?? encodeAddress(location.row!, location.col!)}`, name);
+  }
+  /** Take a cell or range out of a name; the name goes when nothing is left. */
+  remove(location: string, name: string): void {
+    const { sheet, area } = decodeLocation(location);
+    if (!this.#names().some((n) => n.name.toLowerCase() === name.toLowerCase())) return;
+    this.#change(name, (m) => m.set(sheet, subtractArea(m.get(sheet) ?? [], area)));
+  }
+  removeEx(location: { sheetName: string; address?: string; row?: number; col?: number }, name: string): void {
+    this.remove(`${quoteSheet(location.sheetName)}!${location.address ?? encodeAddress(location.row!, location.col!)}`, name);
+  }
+  /** Take a cell out of every name. */
+  removeAllNames(location: string | { sheetName: string; address?: string; row?: number; col?: number }): void {
+    const loc = typeof location === "string" ? location : `${quoteSheet(location.sheetName)}!${location.address ?? encodeAddress(location.row!, location.col!)}`;
+    for (const n of this.#names()) this.remove(loc, n.name);
+  }
+  /** Names covering a cell: getNames("Sheet1!A1"). */
+  getNames(location: string): string[] {
+    const { sheet, area } = decodeLocation(location);
+    return this.#names()
+      .filter((n) => (nameAreas(n.ref)!.get(sheet) ?? []).some((r) => contains(r, area)))
+      .map((n) => n.name);
+  }
+  getNamesEx(location: { sheetName: string; address?: string; row?: number; col?: number }): string[] {
+    return this.getNames(`${quoteSheet(location.sheetName)}!${location.address ?? encodeAddress(location.row!, location.col!)}`);
+  }
+  /** A name's ranges, as "Sheet1!$A$1:$B$2". */
+  getRanges(name: string): { name: string; ranges: string[] } {
+    const n = this.#names().find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (!n) return { name, ranges: [] };
+    const ranges: string[] = [];
+    for (const [s, rects] of nameAreas(n.ref)!) for (const r of rects) ranges.push(`${quoteSheet(s)}!${absArea(r)}`);
+    return { name: n.name, ranges };
+  }
+  /** Each name with each cell it covers that exists. */
+  forEach(cb: (name: string, cell: Cell) => void): void {
+    for (const n of this.#names())
+      for (const [s, rects] of nameAreas(n.ref)!) {
+        const ws = this.workbook.getWorksheet(s);
+        if (!ws) continue;
+        for (const c of ws.sheetcraft.cells()) if (rects.some((r) => covers(r, c.row, c.col))) cb(n.name, ws.wrap(c));
+      }
+  }
+  get model(): { name: string; ranges: string[] }[] {
+    return this.#names().map((n) => this.getRanges(n.name));
+  }
+  set model(value: { name: string; ranges: string[] }[]) {
+    const names = this.workbook.sheetcraft.names;
+    for (const n of this.#names()) names.splice(names.indexOf(n), 1);
+    for (const d of value) for (const r of d.ranges) this.add(r, d.name);
+  }
+}
+
+// ---------------------------------------------------------------- images
+
+export interface Image {
+  extension: "jpeg" | "png" | "gif" | string;
+  base64?: string;
+  filename?: string;
+  buffer?: Uint8Array;
+}
+
+export interface AnchorModel {
+  nativeCol: number;
+  nativeColOff: number;
+  nativeRow: number;
+  nativeRowOff: number;
+}
+
+/** A corner of an image, 0-based as exceljs counts: `col` and `row` with the fraction into the cell. */
+export class Anchor implements AnchorModel {
+  nativeCol = 0;
+  nativeColOff = 0;
+  nativeRow = 0;
+  nativeRowOff = 0;
+  /** @internal */
+  constructor(
+    readonly worksheet?: Worksheet,
+    at?: Partial<AnchorModel> & { col?: number; row?: number },
+  ) {
+    if (at?.nativeCol !== undefined) {
+      this.nativeCol = at.nativeCol || 0;
+      this.nativeColOff = at.nativeColOff || 0;
+      this.nativeRow = at.nativeRow || 0;
+      this.nativeRowOff = at.nativeRowOff || 0;
+    } else if (at?.col !== undefined) {
+      this.col = at.col;
+      this.row = at.row ?? 0;
+    }
+  }
+  // exceljs's cell sizes in EMU: a set column width × 10000 (else 640000), a set row height × 10000 (else 180000)
+  get colWidth(): number {
+    const w = this.worksheet?.sheetcraft.columns.get(this.nativeCol + 1)?.width;
+    return w !== undefined && w !== 9 ? Math.floor(w * 10000) : 640000;
+  }
+  get rowHeight(): number {
+    const h = this.worksheet?.sheetcraft.rows.get(this.nativeRow + 1)?.height;
+    return h ? Math.floor(h * 10000) : 180000;
+  }
+  get col(): number {
+    return this.nativeCol + Math.min(this.colWidth - 1, this.nativeColOff) / this.colWidth;
+  }
+  set col(v: number) {
+    this.nativeCol = Math.floor(v);
+    this.nativeColOff = Math.floor((v - this.nativeCol) * this.colWidth);
+  }
+  get row(): number {
+    return this.nativeRow + Math.min(this.rowHeight - 1, this.nativeRowOff) / this.rowHeight;
+  }
+  set row(v: number) {
+    this.nativeRow = Math.floor(v);
+    this.nativeRowOff = Math.floor((v - this.nativeRow) * this.rowHeight);
+  }
+  get model(): AnchorModel {
+    return { nativeCol: this.nativeCol, nativeColOff: this.nativeColOff, nativeRow: this.nativeRow, nativeRowOff: this.nativeRowOff };
+  }
+}
+
+type AnchorInput = Partial<AnchorModel> & { col?: number; row?: number };
+export interface ImageRange {
+  tl: AnchorInput;
+  br?: AnchorInput;
+  ext?: { width: number; height: number };
+  editAs?: "oneCell" | "twoCell" | "absolute";
+  hyperlinks?: unknown;
+}
+
+const pointOf = (a: Anchor): core.PicturePoint => ({ col: a.nativeCol + 1, row: a.nativeRow + 1, colOffset: a.nativeColOff, rowOffset: a.nativeRowOff });
+const anchorOf = (ws: Worksheet, p: core.PicturePoint) =>
+  new Anchor(ws, { nativeCol: p.col - 1, nativeColOff: p.colOffset ?? 0, nativeRow: p.row - 1, nativeRowOff: p.rowOffset ?? 0 });
+
+/** Each picture's image id in its workbook's media list. */
+const pictureImage = new WeakMap<core.Picture, number>();
+/** One-cell anchors made without an editAs, which exceljs leaves unset until the file is read back. */
+const unsetEditAs = new WeakSet<core.PictureAnchor>();
+/** Bytes still to be read from a file before writing, by the placeholder pictures hold. */
+const pendingFiles = new WeakMap<Uint8Array, string>();
 
 function rangeOf(args: (string | number)[]): string {
   if (args.length === 1 && typeof args[0] === "string") return args[0];
@@ -1117,6 +1619,7 @@ class Xlsx {
   }
   /** The workbook as .xlsx bytes (a Buffer in Node). */
   async writeBuffer(): Promise<Uint8Array> {
+    await this.workbook.loadImageFiles();
     return asBuffer(await core.write(this.workbook.sheetcraft));
   }
   async readFile(path: string): Promise<Workbook> {
@@ -1125,6 +1628,7 @@ class Xlsx {
   }
   async writeFile(path: string): Promise<void> {
     const fs = await import("node:fs/promises");
+    await this.workbook.loadImageFiles();
     await fs.writeFile(path, await core.write(this.workbook.sheetcraft));
   }
   /** Read from a stream. */
@@ -1165,6 +1669,10 @@ export class Workbook {
   company?: string;
   manager?: string;
 
+  /** Workbook-wide names of cells and ranges (`cell.name` for one cell). */
+  readonly definedNames = new DefinedNames(this);
+  #media: { image: Image & { type: "image"; name?: string }; data?: Uint8Array }[] = [];
+
   /** The sheetcraft workbook underneath. */
   get sheetcraft(): core.Workbook {
     return this.#core;
@@ -1174,7 +1682,65 @@ export class Workbook {
     this.#core = wb;
     this.#sheets = new Map();
     this.#nextId = 1;
-    for (const s of wb.sheets) this.#wrap(s);
+    this.#media = [];
+    for (const s of wb.sheets) {
+      this.#wrap(s);
+      for (const p of s.pictures) this.imageIdOf(p);
+    }
+  }
+
+  /** Add an image to place with worksheet.addImage: { buffer | base64 | filename, extension }. Returns its id. */
+  addImage(image: Image): number {
+    if (!image || (image.buffer === undefined && image.base64 === undefined && image.filename === undefined)) throw new TypeError("an image needs a buffer, base64 or filename");
+    this.#media.push({ image: { ...image, type: "image" } });
+    return this.#media.length - 1;
+  }
+  getImage(id: number): (Image & { type: "image"; name?: string }) | undefined {
+    return this.#media[id]?.image;
+  }
+  /** @internal The bytes of an image (a placeholder, read when writing, for a file). */
+  imageData(id: number): Uint8Array {
+    const m = this.#media[id];
+    if (!m) throw new RangeError(`no image with id ${id}`);
+    if (!m.data) {
+      const { buffer, base64, filename } = m.image;
+      if (buffer !== undefined) m.data = toBytes(buffer);
+      else if (base64 !== undefined) {
+        const bin = atob(base64.slice(base64.indexOf(",") + 1));
+        m.data = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      } else {
+        m.data = new Uint8Array(0);
+        pendingFiles.set(m.data, filename!);
+      }
+    }
+    return m.data;
+  }
+  /** @internal A picture's image id, adding read pictures' bytes to the media list. */
+  imageIdOf(p: core.Picture): number {
+    const known = pictureImage.get(p);
+    if (known !== undefined) return known;
+    let id = this.#media.findIndex((m) => m.data === p.data);
+    if (id < 0) {
+      id = this.#media.push({ image: { type: "image", name: `image${this.#media.length + 1}`, extension: p.type === "jpg" ? "jpeg" : p.type, buffer: asBuffer(p.data) }, data: p.data }) - 1;
+    }
+    pictureImage.set(p, id);
+    return id;
+  }
+  /** @internal Read image files added by filename into the pictures that use them. */
+  async loadImageFiles(): Promise<void> {
+    const read = new Map<Uint8Array, Uint8Array>();
+    for (const s of this.#core.sheets)
+      for (const p of s.pictures) {
+        const file = pendingFiles.get(p.data);
+        if (file === undefined) continue;
+        let bytes = read.get(p.data);
+        if (!bytes) {
+          const fs = await import("node:fs/promises");
+          read.set(p.data, (bytes = new Uint8Array(await fs.readFile(file))));
+        }
+        p.data = bytes;
+      }
+    for (const m of this.#media) if (m.data && read.has(m.data)) m.data = read.get(m.data);
   }
   #wrap(s: core.Worksheet): Worksheet {
     let w = this.#sheets.get(s);
@@ -1207,5 +1773,5 @@ export class Workbook {
   }
 }
 
-const ExcelJS = { Workbook, ValueType, FormulaType };
+const ExcelJS = { Workbook, ValueType, FormulaType, Anchor };
 export default ExcelJS;

@@ -3,6 +3,7 @@
 // from the other's file.
 // Usage: npm install --no-save exceljs@4.4.0 && npm run build && node test/exceljs-parity.mjs
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -16,6 +17,10 @@ const PY = process.env.SHEETCRAFT_PYTHON;
 const ORACLE = join(dirname(fileURLToPath(import.meta.url)), "oracle.py");
 const dir = process.env.PARITY_DIR ?? mkdtempSync(join(tmpdir(), "sheetcraft-parity-"));
 let failures = 0;
+
+// a 2×1 PNG and a 1×1 GIF
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR42mP8z8DwnwEIGAEOBQIA/5bX4QAAAABJRU5ErkJggg==", "base64");
+const GIF = Buffer.from("R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=", "base64");
 
 const stops = [{ position: 0, color: { argb: "FF000000" } }, { position: 1, color: { argb: "FFFFFFFF" } }];
 
@@ -79,10 +84,38 @@ function build(lib) {
   third.getRow(5).values = { };
   third.getRow(6).values = [, "B6", , "D6"];
   third.unMergeCells("A1");
+  // Extras: validation, names and images. Its row counts are not compared: exceljs makes rows for
+  // the cells validations are set on and for image corners, and writes them empty.
+  const ex = wb.addWorksheet("Extras");
+  ex.getCell("A1").value = "extras";
+  ex.getColumn(4).width = 12.5;
+  ex.getRow(16).height = 20;
+  // data validation
+  ex.getCell("A11").dataValidation = { type: "list", allowBlank: true, formulae: ['"One,Two,Three"'] };
+  for (let r = 12; r <= 14; r++) ex.getCell(`A${r}`).dataValidation = { type: "whole", operator: "greaterThan", showErrorMessage: true, errorTitle: "Bad", error: "Too small", formulae: [5] };
+  ex.getCell("B12").dataValidation = { type: "decimal", operator: "between", allowBlank: true, showInputMessage: true, promptTitle: "P", prompt: "between", formulae: [1.5, 7.25] };
+  ex.getCell("B13").dataValidation = { type: "date", operator: "lessThan", formulae: [new Date(Date.UTC(2026, 0, 1))] };
+  ex.getCell("B14").dataValidation = { type: "textLength", operator: "lessThanOrEqual", errorStyle: "warning", showErrorMessage: true, formulae: [10] };
+  ex.getCell("C12").dataValidation = { type: "custom", formulae: ["ISNUMBER(C12)"] };
+  ex.dataValidations.add("D12:E13", { type: "list", formulae: ["$A$1:$A$3"] });
+  // names
+  ex.getCell("A2").name = "first";
+  ex.getCell("A3").addName("ids");
+  ex.getCell("A4").addName("ids");
+  ex.getCell("B3").addName("ids");
+  wb.definedNames.add("Extras!$B$5:$C$6", "block");
+  ex.getCell("C6").addName("corner");
+  // images
+  const png = wb.addImage({ buffer: PNG, extension: "png" });
+  const gif = wb.addImage({ base64: `data:image/gif;base64,${Buffer.from(GIF).toString("base64")}`, extension: "gif" });
+  ex.addImage(png, "B16:C18");
+  ex.addImage(png, { tl: { col: 3.5, row: 15.25 }, ext: { width: 20, height: 10 } });
+  ex.addImage(gif, { tl: { col: 0, row: 20 }, br: { col: 2.25, row: 22 }, editAs: "absolute" });
+  ws.getCell("B2").addName("ids");
   return wb;
 }
 
-const CELLS = ["A1", "B1", "C1", "A2", "B2", "C2", "D2", "D3", "D4", "E2", "E3", "E4", "E5", "E6", "E7", "F2", "A3", "B3", "B4", "B5", "C5", "C6", "C7", "G1", "H2", "G4", "H5", "A5", "B6", "A8", "A9", "A10", "Z99"];
+const CELLS = ["A11", "A12", "A13", "A14", "B12", "B13", "B14", "C12", "D12", "E13", "C6", "A1", "B1", "C1", "A2", "B2", "C2", "D2", "D3", "D4", "E2", "E3", "E4", "E5", "E6", "E7", "F2", "A3", "B3", "B4", "B5", "C5", "C6", "C7", "G1", "H2", "G4", "H5", "A5", "B6", "A8", "A9", "A10", "Z99"];
 /** JSON with sorted keys and dates as ISO text, so values compare whatever their key order. */
 const json = (v) =>
   JSON.stringify(v, function (k, x) {
@@ -137,6 +170,7 @@ function readValue(v, cell) {
 /** Everything the test looks at, as one comparable object. */
 function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
   const out = {};
+  out.names = wb.definedNames.model.map((n) => [n.name, [...n.ranges].sort()]).sort();
   out.sheets = wb.worksheets.map((w) => [w.name, w.state, w.id]);
   wb.eachSheet((ws, id) => {
     const p = (out[ws.name] = {});
@@ -161,9 +195,12 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
         hyperlink: c.hyperlink,
         note: c.note === undefined ? undefined : typeof c.note === "string" ? c.note : c.note.texts.map((t) => t.text).join(""),
         numFmt: c.numFmt === "General" ? undefined : c.numFmt,
+        validation: json(c.dataValidation),
+        names: [...c.names].sort(),
         style: styleFix({ font: c.font, fill: c.fill, border: c.border, alignment: c.alignment, protection: c.protection }),
       };
     }
+    p.images = ws.getImages().map((i) => [i.imageId, i.range.tl.model, i.range.br?.model, i.range.ext, i.range.editAs, wb.getImage(i.imageId).extension]);
     p.columns = ws.columns.map((c) => [c.number, c.letter, c.width, c.hidden]);
     const eachCell = [];
     ws.getRow(2).eachCell((c, n) => eachCell.push(n));
@@ -177,7 +214,12 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
   return out;
 }
 
-function compare(label, a, b, expected = []) {
+/**
+ * Known differences: the Extras sheet's row counts (see build); and in memory, exceljs does not find a
+ * validation added for a range from its cells (it does once the file is read back), sheetcraft does.
+ */
+const EXTRA_ROWS = [".Extras.counts", ".Extras.emptyRows", ".Extras.sheetValues"];
+function compare(label, a, b, expected = EXTRA_ROWS) {
   const diffs = [];
   const walk = (x, y, path) => {
     if (json(x) === json(y)) return;
@@ -194,7 +236,7 @@ function compare(label, a, b, expected = []) {
 }
 
 // Probing makes cells (getCell does), so the files are written from fresh builds.
-compare("in memory", probe(build(theirs)), probe(build(ours)));
+compare("in memory", probe(build(theirs)), probe(build(ours)), [...EXTRA_ROWS, ".Extras.cells.D12.validation", ".Extras.cells.E13.validation"]);
 
 const fileTheirs = join(dir, "exceljs.xlsx");
 const fileOurs = join(dir, "sheetcraft.xlsx");
@@ -239,6 +281,19 @@ if (PY) {
     return d;
   };
   compare("openpyxl reads both files the same", dump(fileTheirs), dump(fileOurs));
+  const pics = (f) => {
+    const r = spawnSync(PY, ["-I", ORACLE, "pics", f], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  // openpyxl finds no pictures in exceljs's file, so ours are checked against what was placed
+  const sha = (b) => createHash("sha256").update(b).digest("hex");
+  const seen = pics(fileOurs).Extras.pictures.map((p) => [p.anchor, p.sha, p.format]);
+  compare("openpyxl reads the pictures in sheetcraft's file", seen, [
+    [{ type: "oneCell", from: { col: 4, colOffset: 62500, row: 16, rowOffset: 50000 }, width: 190500, height: 95250 }, sha(PNG), "png"],
+    [{ type: "twoCell", editAs: "oneCell", from: { col: 2, row: 16 }, to: { col: 4, row: 19 } }, sha(PNG), "png"],
+    [{ type: "twoCell", editAs: "absolute", from: { col: 1, row: 21 }, to: { col: 3, colOffset: 160000, row: 23 } }, sha(GIF), "gif"],
+  ]);
 }
 
 if (failures) {
