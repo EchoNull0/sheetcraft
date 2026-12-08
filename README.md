@@ -112,6 +112,23 @@ Start reading `w.readable` before adding rows: writes wait for the reader, which
 
 Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files past 4 GiB use ZIP64; if a single sheet can pass 4 GiB of XML (tens of millions of cells), pass `zip64: "always"`, since a streamed part has to say it is ZIP64 before its data. Any error stops the writer, and whoever reads `readable` gets it too.
 
+`WorkbookReader` reads a file a row at a time. It reads the ZIP by offset, so a Blob or a file opened with `openAsBlob` is never loaded whole, and only the rows you are on are kept:
+
+```ts
+import { WorkbookReader } from "sheetcraft";
+import { openAsBlob } from "node:fs";
+
+const book = await WorkbookReader.open(await openAsBlob("big.xlsx"));
+// in a browser: WorkbookReader.open(input.files[0]); bytes (Uint8Array) work too
+console.log(book.sheetNames);
+for await (const row of book.rows("Data")) {
+  console.log(row.number, row.values);   // values[0] is column A, empty cells are null
+  // row.cells: Cell objects with formulas, formats, styles, rich text and notes; row.info: height, hidden, group
+}
+```
+
+`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, data validation and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
+
 ## Supported so far
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
@@ -128,9 +145,9 @@ Editing an existing file keeps what sheetcraft does not model: charts, chartshee
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
-Large files: streaming writer (`WorkbookWriter`), ZIP64 reading and writing.
+Large files: streaming writer (`WorkbookWriter`) and reader (`WorkbookReader`), ZIP64 reading and writing.
 
-Planned: streaming reader for large files and an exceljs-compatible layer.
+Planned: tables, inserting pictures, conditional formatting, and an exceljs-compatible layer.
 
 ## Development
 

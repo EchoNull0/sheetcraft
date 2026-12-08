@@ -6,6 +6,8 @@ export { Workbook, Worksheet, Cell, CellError, listFormula, type Note, type Text
 export { encodeAddress, decodeAddress, encodeRange, decodeRange, colToName, nameToCol, type Range } from "./address.js";
 export type { Style, Font, Fill, PatternFill, GradientFill, GradientStop, PatternType, Border, BorderSide, BorderLineStyle, Alignment, Protection, Color, UnderlineStyle, NamedStyle } from "./styles.js";
 export { WorkbookWriter, SheetWriter, type WorkbookWriterOptions, type SheetWriterOptions } from "./stream.js";
+export { WorkbookReader, type RowData, type ReadSource } from "./readstream.js";
+export type { ByteSource } from "./zip.js";
 export { dateToSerial, serialToDate, isDateFormat } from "./numfmt.js";
 
 /** Read an .xlsx file from bytes. */

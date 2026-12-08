@@ -1,5 +1,5 @@
-import { CellError, Workbook, type CellValue, type DataValidation, type DefinedName, type Note, type TextRun, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
-import { attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
+import { CellError, Workbook, type Cell, type CellValue, type RowInfo, type DataValidation, type DefinedName, type Note, type TextRun, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
+import { XmlParser, attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { readFont, readStyleSheet, type Style } from "./styles.js";
 import { decodeAddress, decodeRange, encodeRange } from "./address.js";
@@ -8,11 +8,13 @@ import { palettes, readIndexedColors, readThemeColors, type Palette } from "./co
 import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Rel } from "./carry.js";
 
 const dec = new TextDecoder();
+/** Characters of sheet XML parsed per step. */
+const XML_PIECE = 1 << 20;
 
 const bool = (v: string | undefined) => v === "1" || v === "true";
 
 /** A shared or inline string: its text, and runs when it has rich-text runs. */
-interface StringItem {
+export interface StringItem {
   text: string;
   runs?: TextRun[];
 }
@@ -36,11 +38,52 @@ function stringItem(si: XmlElement): StringItem {
   return out;
 }
 
-export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
-  const files = await readZip(buf);
-  const pkg = readPkg(files);
+/** What decoding cells needs from the workbook: shared strings and what each style index means. */
+export interface CellContext {
+  sst: StringItem[];
+  xfFmt: (string | undefined)[];
+  xfStyle: (Style | undefined)[];
+  xfStyleName: (string | undefined)[];
+  xfDate: boolean[];
+  date1904: boolean;
+}
+
+/** A sheet listed in the workbook, with where its part is (if it has one we can read). */
+export interface SheetPart {
+  ws: Worksheet;
+  rel?: Rel;
+}
+
+export interface BookInfo {
+  wb: Workbook;
+  ctx: CellContext;
+  wbPath: string;
+  wbXml: XmlElement;
+  wbRels: Map<string, Rel>;
+  rootRels: Map<string, Rel>;
+  stylesPath?: string;
+  sheets: SheetPart[];
+}
+
+/** The workbook part's target, from the package relationships. */
+export function workbookPath(files: Map<string, Uint8Array>): string | undefined {
+  return [...relsFor(files, "").values()].find((r) => relType(r.type) === "officeDocument")?.target;
+}
+
+/** Parts readBookInfo looks at besides .rels files: the workbook and what it links to by type. */
+export function bookPartPaths(wbPath: string, wbRels: Map<string, Rel>): string[] {
+  const out = [wbPath];
+  for (const r of wbRels.values()) if (!r.external && ["sharedStrings", "styles", "theme"].includes(relType(r.type))) out.push(r.target);
+  return out;
+}
+
+/**
+ * Everything but the cells: workbook settings, shared strings, styles, sheet list and defined names.
+ * `files` needs the .rels parts and those named by bookPartPaths.
+ */
+export function readBookInfo(files: Map<string, Uint8Array>): BookInfo {
   const rootRels = relsFor(files, "");
-  const wbPath = [...rootRels.values()].find((r) => relType(r.type) === "officeDocument")?.target;
+  const wbPath = workbookPath(files);
   if (!wbPath || !files.has(wbPath)) throw new Error("not an xlsx file: no workbook part");
   const wbXml = parseXml(dec.decode(files.get(wbPath)!));
   const wbRels = relsFor(files, wbPath);
@@ -48,125 +91,38 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   const wb = new Workbook();
   const pr = kid(wbXml, "workbookPr");
   wb.date1904 = pr ? ["1", "true"].includes(pr.attrs.date1904) : false;
+  const ctx: CellContext = { sst: [], xfFmt: [], xfStyle: [], xfStyleName: [], xfDate: [], date1904: wb.date1904 };
 
   // shared strings
   const sstPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "sharedStrings")?.target;
-  const sst: StringItem[] = [];
   if (sstPath && files.has(sstPath)) {
-    for (const si of kids(parseXml(dec.decode(files.get(sstPath)!)), "si")) sst.push(stringItem(si));
+    for (const si of kids(parseXml(dec.decode(files.get(sstPath)!)), "si")) ctx.sst.push(stringItem(si));
   }
 
   // styles: xf index → number format code and style
-  let xfFmt: (string | undefined)[] = [];
-  let xfStyle: (Style | undefined)[] = [];
-  let xfStyleName: (string | undefined)[] = [];
-  const xfDate: boolean[] = [];
   const stylesPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "styles")?.target;
   const palette: Palette = {};
   if (stylesPath && files.has(stylesPath)) {
     const stylesXml = parseXml(dec.decode(files.get(stylesPath)!));
     palette.indexed = readIndexedColors(stylesXml);
     const sheet = readStyleSheet(stylesXml, BUILTIN_NUMFMTS);
-    xfFmt = sheet.xfFmt;
-    xfStyle = sheet.xfStyle;
-    xfStyleName = sheet.xfStyleName;
+    ctx.xfFmt = sheet.xfFmt;
+    ctx.xfStyle = sheet.xfStyle;
+    ctx.xfStyleName = sheet.xfStyleName;
     wb.cellStyles.push(...sheet.namedStyles);
-    sheet.xfFmt.forEach((code, i) => xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
+    sheet.xfFmt.forEach((code, i) => ctx.xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
     if (sheet.defaultFont) wb.defaultFont = sheet.defaultFont;
   }
   const themePath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "theme")?.target;
   if (themePath && files.has(themePath)) palette.theme = readThemeColors(parseXml(dec.decode(files.get(themePath)!)));
   palettes.set(wb, palette);
-  captureBook(wb, pkg, wbPath, wbXml, wbRels, rootRels, stylesPath);
 
+  const sheets: SheetPart[] = [];
   const sheetsEl = kid(wbXml, "sheets");
   for (const sh of sheetsEl ? kids(sheetsEl, "sheet") : []) {
-    const rel = wbRels.get(attr(sh, "id") ?? "");
     const ws = wb.addSheet(sh.attrs.name);
     if (sh.attrs.state === "hidden" || sh.attrs.state === "veryHidden") ws.state = sh.attrs.state;
-    if (rel && !rel.external && relType(rel.type) === "chartsheet" && files.has(rel.target)) captureChartsheet(ws, pkg, rel.target);
-    if (!rel || rel.external || relType(rel.type) !== "worksheet" || !files.has(rel.target)) continue;
-    const doc = parseXml(dec.decode(files.get(rel.target)!));
-    const rels = relsFor(files, rel.target);
-    captureSheet(ws, pkg, doc, rels);
-    readLayout(doc, ws);
-    const data = kid(doc, "sheetData");
-    if (!data) continue;
-    let rowNum = 0;
-    for (const rowEl of kids(data, "row")) {
-      rowNum = rowEl.attrs.r ? Number(rowEl.attrs.r) : rowNum + 1;
-      const ht = rowEl.attrs.ht;
-      const custom = ht !== undefined && bool(rowEl.attrs.customHeight);
-      const level = outlineLevel(rowEl.attrs.outlineLevel);
-      const collapsed = bool(rowEl.attrs.collapsed);
-      if (custom || bool(rowEl.attrs.hidden) || level || collapsed) {
-        const info = ws.row(rowNum);
-        if (custom) info.height = Number(ht);
-        if (bool(rowEl.attrs.hidden)) info.hidden = true;
-        if (level) info.outlineLevel = level;
-        if (collapsed) info.collapsed = true;
-      }
-      let colNum = 0;
-      for (const c of kids(rowEl, "c")) {
-        if (c.attrs.r) {
-          const a = decodeAddress(c.attrs.r);
-          colNum = a.col;
-          rowNum = a.row;
-        } else colNum++;
-        const s = Number(c.attrs.s ?? 0);
-        const t = c.attrs.t ?? "n";
-        const vEl = kid(c, "v");
-        const fEl = kid(c, "f");
-        const raw = vEl ? text(vEl) : undefined;
-        let value: CellValue = null;
-        let runs: TextRun[] | undefined;
-        if (t === "s" || t === "inlineStr") {
-          const is = kid(c, "is");
-          const item = t === "s" ? (raw !== undefined ? (sst[Number(raw)] ?? { text: "" }) : undefined) : is ? stringItem(is) : { text: "" };
-          value = item ? item.text : null;
-          runs = item?.runs;
-        } else if (t === "str") value = raw !== undefined ? unescapeOoxml(raw) : null;
-        else if (t === "b") value = raw !== undefined ? raw === "1" || raw === "true" : null;
-        else if (t === "e") value = raw !== undefined ? new CellError(raw) : null;
-        else if (t === "d") value = raw !== undefined ? new Date(raw.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(raw) ? raw : raw + "Z") : null;
-        else if (raw !== undefined && raw !== "") {
-          const n = Number(raw);
-          value = xfDate[s] ? serialToDate(n, wb.date1904) : n;
-        }
-        const fmt = xfFmt[s];
-        const style = xfStyle[s];
-        const styleName = xfStyleName[s];
-        const formula = fEl && text(fEl) !== "" ? text(fEl) : undefined;
-        if (value === null && formula === undefined && fmt === undefined && style === undefined && styleName === undefined) continue;
-        const cell = ws.cell(rowNum, colNum);
-        cell.value = value;
-        if (runs) cell.richText = runs;
-        if (formula !== undefined) cell.formula = formula;
-        if (fmt !== undefined) cell.numFmt = fmt;
-        if (style !== undefined) cell.style = style;
-        if (styleName !== undefined) cell.styleName = styleName;
-      }
-    }
-    readNotes(files, rels, ws);
-    // hyperlinks come after sheetData; attach once cells exist
-    const hl = kid(doc, "hyperlinks");
-    if (hl) {
-      for (const h of kids(hl, "hyperlink")) {
-        if (!h.attrs.ref) continue;
-        const id = attr(h, "id");
-        const target = id !== undefined ? rels.get(id) : undefined;
-        let link: string | undefined;
-        if (target?.external) link = target.target + (h.attrs.location ? `#${h.attrs.location}` : "");
-        else if (h.attrs.location !== undefined) link = `#${h.attrs.location}`;
-        if (link === undefined) continue;
-        // A hyperlink may cover a range; Excel stores it once, we put it on the top-left cell.
-        const r = decodeRange(h.attrs.ref);
-        const cell = ws.cell(r.top, r.left);
-        cell.hyperlink = link;
-        if (r.bottom > r.top || r.right > r.left) cell.hyperlinkRange = encodeRange(r);
-        if (h.attrs.tooltip !== undefined) cell.hyperlinkTooltip = h.attrs.tooltip;
-      }
-    }
+    sheets.push({ ws, rel: wbRels.get(attr(sh, "id") ?? "") });
   }
 
   const dn = kid(wbXml, "definedNames");
@@ -181,14 +137,138 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     if (d.attrs.comment !== undefined) n.comment = d.attrs.comment;
     wb.names.push(n);
   }
+  return { wb, ctx, wbPath, wbXml, wbRels, rootRels, stylesPath, sheets };
+}
+
+/** The worksheet part of a listed sheet, or undefined for a chartsheet or a missing part. */
+export const worksheetPath = (s: SheetPart, has: (p: string) => boolean) =>
+  s.rel && !s.rel.external && relType(s.rel.type) === "worksheet" && has(s.rel.target) ? s.rel.target : undefined;
+
+/**
+ * Decode one <row>: its settings go to `info(n)` when it has any, its cells to `cell(r, c)`.
+ * `prev` is the previous row's number (rows without r follow it); returns this row's number.
+ */
+export function readRow(rowEl: XmlElement, prev: number, ctx: CellContext, info: (n: number) => RowInfo, cellAt: (r: number, c: number) => Cell): number {
+  let rowNum = rowEl.attrs.r ? Number(rowEl.attrs.r) : prev + 1;
+  const ht = rowEl.attrs.ht;
+  const custom = ht !== undefined && bool(rowEl.attrs.customHeight);
+  const level = outlineLevel(rowEl.attrs.outlineLevel);
+  const collapsed = bool(rowEl.attrs.collapsed);
+  if (custom || bool(rowEl.attrs.hidden) || level || collapsed) {
+    const ri = info(rowNum);
+    if (custom) ri.height = Number(ht);
+    if (bool(rowEl.attrs.hidden)) ri.hidden = true;
+    if (level) ri.outlineLevel = level;
+    if (collapsed) ri.collapsed = true;
+  }
+  let colNum = 0;
+  for (const c of kids(rowEl, "c")) {
+    if (c.attrs.r) {
+      const a = decodeAddress(c.attrs.r);
+      colNum = a.col;
+      rowNum = a.row;
+    } else colNum++;
+    const s = Number(c.attrs.s ?? 0);
+    const t = c.attrs.t ?? "n";
+    const vEl = kid(c, "v");
+    const fEl = kid(c, "f");
+    const raw = vEl ? text(vEl) : undefined;
+    let value: CellValue = null;
+    let runs: TextRun[] | undefined;
+    if (t === "s" || t === "inlineStr") {
+      const is = kid(c, "is");
+      const item = t === "s" ? (raw !== undefined ? (ctx.sst[Number(raw)] ?? { text: "" }) : undefined) : is ? stringItem(is) : { text: "" };
+      value = item ? item.text : null;
+      runs = item?.runs;
+    } else if (t === "str") value = raw !== undefined ? unescapeOoxml(raw) : null;
+    else if (t === "b") value = raw !== undefined ? raw === "1" || raw === "true" : null;
+    else if (t === "e") value = raw !== undefined ? new CellError(raw) : null;
+    else if (t === "d") value = raw !== undefined ? new Date(raw.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(raw) ? raw : raw + "Z") : null;
+    else if (raw !== undefined && raw !== "") {
+      const n = Number(raw);
+      value = ctx.xfDate[s] ? serialToDate(n, ctx.date1904) : n;
+    }
+    const fmt = ctx.xfFmt[s];
+    const style = ctx.xfStyle[s];
+    const styleName = ctx.xfStyleName[s];
+    const formula = fEl && text(fEl) !== "" ? text(fEl) : undefined;
+    if (value === null && formula === undefined && fmt === undefined && style === undefined && styleName === undefined) continue;
+    const cell = cellAt(rowNum, colNum);
+    cell.value = value;
+    if (runs) cell.richText = runs;
+    if (formula !== undefined) cell.formula = formula;
+    if (fmt !== undefined) cell.numFmt = fmt;
+    if (style !== undefined) cell.style = style;
+    if (styleName !== undefined) cell.styleName = styleName;
+  }
+  return rowNum;
+}
+
+/** Comments parts the sheet links to; the full reader and the streaming one load these. */
+export function commentPaths(rels: Map<string, Rel>, has: (p: string) => boolean): string[] {
+  return [...rels.values()].filter((r) => !r.external && relType(r.type) === "comments" && has(r.target)).map((r) => r.target);
+}
+
+export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
+  const files = await readZip(buf);
+  const pkg = readPkg(files);
+  const { wb, ctx, wbPath, wbXml, wbRels, rootRels, stylesPath, sheets } = readBookInfo(files);
+  captureBook(wb, pkg, wbPath, wbXml, wbRels, rootRels, stylesPath);
+  const has = (p: string) => files.has(p);
+
+  for (const sp of sheets) {
+    const { ws, rel } = sp;
+    if (rel && !rel.external && relType(rel.type) === "chartsheet" && files.has(rel.target)) captureChartsheet(ws, pkg, rel.target);
+    const path = worksheetPath(sp, has);
+    if (!path) continue;
+    // Rows are decoded as they are parsed and then dropped, so the sheet's XML tree stays small.
+    let rowNum = 0;
+    const parser = new XmlParser((el, parent) => {
+      if (el.name !== "row" || parent.name !== "sheetData") return false;
+      rowNum = readRow(el, rowNum, ctx, (n) => ws.row(n), (r, c) => ws.cell(r, c));
+      parent.children.length = 0; // whitespace between rows
+      return true;
+    });
+    const bytes = files.get(path)!;
+    const td = new TextDecoder();
+    for (let at = 0; at < bytes.length; at += XML_PIECE) parser.feed(td.decode(bytes.subarray(at, at + XML_PIECE), { stream: true }));
+    parser.feed(td.decode());
+    const doc = parser.end();
+    const rels = relsFor(files, path);
+    captureSheet(ws, pkg, doc, rels);
+    readLayout(doc, ws);
+    for (const n of readNotes(files, commentPaths(rels, has))) ws.cell(n.row, n.col).note = n.note;
+    readHyperlinks(doc, rels, ws);
+  }
   return wb;
 }
 
+/** Hyperlinks come after sheetData; they go on the top-left cell of their range, made if needed. */
+export function readHyperlinks(doc: XmlElement, rels: Map<string, Rel>, ws: Worksheet) {
+  const hl = kid(doc, "hyperlinks");
+  if (!hl) return;
+  for (const h of kids(hl, "hyperlink")) {
+    if (!h.attrs.ref) continue;
+    const id = attr(h, "id");
+    const target = id !== undefined ? rels.get(id) : undefined;
+    let link: string | undefined;
+    if (target?.external) link = target.target + (h.attrs.location ? `#${h.attrs.location}` : "");
+    else if (h.attrs.location !== undefined) link = `#${h.attrs.location}`;
+    if (link === undefined) continue;
+    // A hyperlink may cover a range; Excel stores it once, we put it on the top-left cell.
+    const r = decodeRange(h.attrs.ref);
+    const cell = ws.cell(r.top, r.left);
+    cell.hyperlink = link;
+    if (r.bottom > r.top || r.right > r.left) cell.hyperlinkRange = encodeRange(r);
+    if (h.attrs.tooltip !== undefined) cell.hyperlinkTooltip = h.attrs.tooltip;
+  }
+}
+
 /** Notes live in a comments part linked from the sheet; the VML drawing only says where the box sits. */
-function readNotes(files: Map<string, Uint8Array>, rels: Map<string, Rel>, ws: Worksheet) {
-  for (const r of rels.values()) {
-    if (r.external || relType(r.type) !== "comments" || !files.has(r.target)) continue;
-    const doc = parseXml(dec.decode(files.get(r.target)!));
+export function readNotes(files: Map<string, Uint8Array>, paths: string[]): { row: number; col: number; note: Note }[] {
+  const out: { row: number; col: number; note: Note }[] = [];
+  for (const path of paths) {
+    const doc = parseXml(dec.decode(files.get(path)!));
     const authorsEl = kid(doc, "authors");
     const authors = authorsEl ? kids(authorsEl, "author").map((a) => unescapeOoxml(text(a))) : [];
     const list = kid(doc, "commentList");
@@ -199,9 +279,10 @@ function readNotes(files: Map<string, Uint8Array>, rels: Map<string, Rel>, ws: W
       const author = authors[Number(c.attrs.authorId)];
       if (author) note.author = author;
       const { top: row, left: col } = decodeRange(c.attrs.ref);
-      ws.cell(row, col).note = note;
+      out.push({ row, col, note });
     }
   }
+  return out;
 }
 
 /** An outline level attribute: 1-7, anything else (absent, 0, junk) as undefined. */
@@ -211,7 +292,7 @@ function outlineLevel(v: string | undefined): number | undefined {
 }
 
 /** Column widths, frozen panes and merged cells. */
-function readLayout(doc: XmlElement, ws: Worksheet) {
+export function readLayout(doc: XmlElement, ws: Worksheet) {
   const cols = kid(doc, "cols");
   for (const c of cols ? kids(cols, "col") : []) {
     const custom = bool(c.attrs.customWidth) && c.attrs.width !== undefined;

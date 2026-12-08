@@ -299,33 +299,77 @@ export async function writeZip(entries: ZipEntry[]): Promise<Uint8Array> {
   return concat(chunks);
 }
 
-export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>> {
-  const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+/** Bytes that can be read at any offset: a whole file in memory, a Blob, or a file handle. */
+export interface ByteSource {
+  readonly size: number;
+  read(offset: number, length: number): Promise<Uint8Array>;
+}
+
+export function bytesSource(buf: Uint8Array): ByteSource {
+  return { size: buf.length, read: async (o, n) => buf.subarray(o, Math.min(o + n, buf.length)) };
+}
+
+/** A Blob or File. In Node, `fs.openAsBlob(path)` reads a file this way without loading it. */
+export function blobSource(blob: Blob): ByteSource {
+  return { size: blob.size, read: async (o, n) => new Uint8Array(await blob.slice(o, o + n).arrayBuffer()) };
+}
+
+/** A file in a ZIP archive, from the central directory. */
+export interface ZipFileInfo {
+  name: string;
+  method: number;
+  crc: number;
+  csize: number;
+  usize: number;
+  /** Offset of the local header. */
+  offset: number;
+}
+
+/** The central directory: every entry, without reading their data. */
+export async function readCentral(src: ByteSource): Promise<ZipFileInfo[]> {
+  // The end record is 22 bytes plus a comment of up to 64 KiB; comments are rare, so look near the end first.
+  let tail: Uint8Array = new Uint8Array(0);
+  let tv = new DataView(tail.buffer);
   let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--) {
-    if (v.getUint32(i, true) === 0x06054b50) {
-      eocd = i;
-      break;
+  for (const want of [1024, 22 + 0xffff + 20]) {
+    const tailLen = Math.min(src.size, want);
+    tail = await src.read(src.size - tailLen, tailLen);
+    tv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+    // Keep room for the ZIP64 locator before the record unless this is the whole file.
+    for (let i = tail.length - 22, stop = tailLen === src.size ? 0 : 20; i >= stop; i--) {
+      if (tv.getUint32(i, true) === 0x06054b50) {
+        eocd = i;
+        break;
+      }
     }
+    if (eocd >= 0 || tailLen === src.size) break;
   }
   if (eocd < 0) throw new Error("not a ZIP file (no end of central directory)");
-  let count = v.getUint16(eocd + 10, true);
-  let p = v.getUint32(eocd + 16, true);
-  if (count === 0xffff || p === MAX32 || v.getUint32(eocd + 12, true) === MAX32) {
+  let count = tv.getUint16(eocd + 10, true);
+  let cdSize = tv.getUint32(eocd + 12, true);
+  let p = tv.getUint32(eocd + 16, true);
+  if (count === 0xffff || p === MAX32 || cdSize === MAX32) {
     const loc = eocd - 20;
-    if (loc < 0 || v.getUint32(loc, true) !== 0x07064b50) {
+    if (loc < 0 || tv.getUint32(loc, true) !== 0x07064b50) {
       if (p === MAX32) throw new Error("corrupt ZIP64 file (no end of central directory locator)");
     } else {
-      const z = Number(v.getBigUint64(loc + 8, true));
-      if (z + 56 > buf.length || v.getUint32(z, true) !== 0x06064b50) throw new Error("corrupt ZIP64 end of central directory");
-      count = Number(v.getBigUint64(z + 32, true));
-      p = Number(v.getBigUint64(z + 48, true));
+      const z = Number(tv.getBigUint64(loc + 8, true));
+      const rec = z + 56 <= src.size ? await src.read(z, 56) : new Uint8Array(0);
+      const rv = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
+      if (rec.length < 56 || rv.getUint32(0, true) !== 0x06064b50) throw new Error("corrupt ZIP64 end of central directory");
+      count = Number(rv.getBigUint64(32, true));
+      cdSize = Number(rv.getBigUint64(40, true));
+      p = Number(rv.getBigUint64(48, true));
     }
   }
+  if (p + cdSize > src.size) throw new Error("corrupt ZIP central directory");
+  const cd = await src.read(p, cdSize);
+  const v = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
   const dec = new TextDecoder();
-  const out = new Map<string, Uint8Array>();
+  const out: ZipFileInfo[] = [];
+  p = 0;
   for (let i = 0; i < count; i++) {
-    if (p + 46 > buf.length || v.getUint32(p, true) !== 0x02014b50) throw new Error("corrupt ZIP central directory");
+    if (p + 46 > cd.length || v.getUint32(p, true) !== 0x02014b50) throw new Error("corrupt ZIP central directory");
     const method = v.getUint16(p + 10, true);
     const crc = v.getUint32(p + 16, true);
     let csize = v.getUint32(p + 20, true);
@@ -333,9 +377,10 @@ export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>>
     const nlen = v.getUint16(p + 28, true);
     const xlen = v.getUint16(p + 30, true);
     const clen = v.getUint16(p + 32, true);
-    let lho = v.getUint32(p + 42, true);
-    const name = dec.decode(buf.subarray(p + 46, p + 46 + nlen));
-    if (usize === MAX32 || csize === MAX32 || lho === MAX32) {
+    let offset = v.getUint32(p + 42, true);
+    if (p + 46 + nlen + xlen > cd.length) throw new Error("corrupt ZIP central directory");
+    const name = dec.decode(cd.subarray(p + 46, p + 46 + nlen));
+    if (usize === MAX32 || csize === MAX32 || offset === MAX32) {
       // ZIP64 extra field holds the values that did not fit, in this order.
       let x = p + 46 + nlen;
       const xend = x + xlen;
@@ -353,7 +398,7 @@ export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>>
           };
           if (usize === MAX32) usize = next();
           if (csize === MAX32) csize = next();
-          if (lho === MAX32) lho = next();
+          if (offset === MAX32) offset = next();
           found = true;
           break;
         }
@@ -362,16 +407,92 @@ export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>>
       if (!found) throw new Error(`ZIP64 sizes missing: ${name}`);
     }
     p += 46 + nlen + xlen + clen;
-    if (v.getUint32(lho, true) !== 0x04034b50) throw new Error(`corrupt ZIP local header: ${name}`);
-    const start = lho + 30 + v.getUint16(lho + 26, true) + v.getUint16(lho + 28, true);
-    const raw = buf.subarray(start, start + csize);
-    let data: Uint8Array;
-    if (method === 0) data = raw.slice();
-    else if (method === 8) data = await inflateRaw(raw);
-    else throw new Error(`unsupported ZIP compression method ${method}: ${name}`);
-    if (data.length !== usize) throw new Error(`ZIP size mismatch: ${name}`);
-    if (crc32(data) !== crc) throw new Error(`ZIP CRC mismatch: ${name}`);
-    if (!name.endsWith("/")) out.set(name, data);
+    out.push({ name, method, crc, csize, usize, offset });
+  }
+  return out;
+}
+
+/** Where an entry's data starts and how long it is. */
+async function dataRange(src: ByteSource, e: ZipFileInfo): Promise<[number, number]> {
+  const h = await src.read(e.offset, 30);
+  const hv = new DataView(h.buffer, h.byteOffset, h.byteLength);
+  if (h.length < 30 || hv.getUint32(0, true) !== 0x04034b50) throw new Error(`corrupt ZIP local header: ${e.name}`);
+  const start = e.offset + 30 + hv.getUint16(26, true) + hv.getUint16(28, true);
+  if (start + e.csize > src.size) throw new Error(`corrupt ZIP entry: ${e.name}`);
+  return [start, e.csize];
+}
+
+/** An entry's data, whole. Size and CRC are checked. */
+export async function readEntry(src: ByteSource, e: ZipFileInfo): Promise<Uint8Array> {
+  const [start, len] = await dataRange(src, e);
+  const raw = await src.read(start, len);
+  let data: Uint8Array;
+  if (e.method === 0) data = raw.slice();
+  else if (e.method === 8) data = await inflateRaw(raw);
+  else throw new Error(`unsupported ZIP compression method ${e.method}: ${e.name}`);
+  if (data.length !== e.usize) throw new Error(`ZIP size mismatch: ${e.name}`);
+  if (crc32(data) !== e.crc) throw new Error(`ZIP CRC mismatch: ${e.name}`);
+  return data;
+}
+
+/** Compressed bytes read per step when streaming an entry. */
+const READ_CHUNK = 1 << 16;
+
+/**
+ * An entry's data in chunks, read and inflated as they are asked for. Size and CRC are checked at
+ * the end; a mismatch is thrown from the last read instead of ending the stream.
+ */
+export async function* entryChunks(src: ByteSource, e: ZipFileInfo): AsyncGenerator<Uint8Array> {
+  if (e.method !== 0 && e.method !== 8) throw new Error(`unsupported ZIP compression method ${e.method}: ${e.name}`);
+  const [start, len] = await dataRange(src, e);
+  let crc = 0;
+  let size = 0;
+  const check = (c: Uint8Array) => {
+    crc = crc32(c, crc);
+    size += c.length;
+    if (size > e.usize) throw new Error(`ZIP size mismatch: ${e.name}`);
+  };
+  if (e.method === 0) {
+    for (let at = 0; at < len; at += READ_CHUNK) {
+      const c = (await src.read(start + at, Math.min(READ_CHUNK, len - at))).slice();
+      check(c);
+      yield c;
+    }
+  } else {
+    const ds = new DecompressionStream("deflate-raw");
+    const w = ds.writable.getWriter();
+    const r = ds.readable.getReader();
+    // Feed compressed bytes as the inflater takes them; errors come out of the reader below.
+    const feed = (async () => {
+      for (let at = 0; at < len; at += READ_CHUNK) await w.write((await src.read(start + at, Math.min(READ_CHUNK, len - at))) as unknown as BufferSource);
+      await w.close();
+    })();
+    feed.catch((err) => r.cancel(err).catch(() => {}));
+    try {
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) break;
+        check(value);
+        yield value;
+      }
+      await feed;
+    } finally {
+      // Stopped early (break out of a for await): let the inflater and the feeder go.
+      r.cancel().catch(() => {});
+      w.abort().catch(() => {});
+      feed.catch(() => {});
+    }
+  }
+  if (size !== e.usize) throw new Error(`ZIP size mismatch: ${e.name}`);
+  if (crc !== e.crc) throw new Error(`ZIP CRC mismatch: ${e.name}`);
+}
+
+export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>> {
+  const src = bytesSource(buf);
+  const out = new Map<string, Uint8Array>();
+  for (const e of await readCentral(src)) {
+    const data = await readEntry(src, e);
+    if (!e.name.endsWith("/")) out.set(e.name, data);
   }
   return out;
 }

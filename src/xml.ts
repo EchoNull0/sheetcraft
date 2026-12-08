@@ -28,77 +28,128 @@ const localName = (q: string) => {
 };
 
 export function parseXml(src: string): XmlElement {
-  const root: XmlElement = { name: "#document", qname: "#document", attrs: {}, children: [] };
-  const stack: XmlElement[] = [root];
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    const lt = src.indexOf("<", i);
-    if (lt < 0) {
-      pushText(stack[stack.length - 1], src.slice(i));
-      break;
-    }
-    if (lt > i) pushText(stack[stack.length - 1], src.slice(i, lt));
-    if (src.startsWith("<?", lt)) {
-      i = mustFind(src, "?>", lt) + 2;
-    } else if (src.startsWith("<!--", lt)) {
-      i = mustFind(src, "-->", lt) + 3;
-    } else if (src.startsWith("<![CDATA[", lt)) {
-      const end = mustFind(src, "]]>", lt);
-      const top = stack[stack.length - 1];
-      top.children.push(src.slice(lt + 9, end));
-      i = end + 3;
-    } else if (src.startsWith("<!", lt)) {
-      i = mustFind(src, ">", lt) + 1;
-    } else if (src[lt + 1] === "/") {
-      const end = mustFind(src, ">", lt);
-      const qname = src.slice(lt + 2, end).trim();
-      const top = stack.pop();
-      if (!top || top.qname !== qname) throw new Error(`XML: unexpected </${qname}>`);
-      i = end + 1;
-    } else {
-      // start tag; find the closing '>' outside attribute quotes
-      let j = lt + 1;
-      let quote = "";
-      for (; j < n; j++) {
-        const c = src[j];
-        if (quote) {
-          if (c === quote) quote = "";
-        } else if (c === '"' || c === "'") quote = c;
-        else if (c === ">") break;
-      }
-      if (j >= n) throw new Error("XML: unterminated tag");
-      let body = src.slice(lt + 1, j);
-      const selfClose = body.endsWith("/");
-      if (selfClose) body = body.slice(0, -1);
-      const m = /^[^\s/>]+/.exec(body);
-      if (!m) throw new Error("XML: bad tag");
-      const qname = m[0];
-      const attrs: Record<string, string> = {};
-      const re = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-      re.lastIndex = qname.length;
-      let a: RegExpExecArray | null;
-      while ((a = re.exec(body))) attrs[a[1]] = decodeEntities(a[3] ?? a[4]);
-      const el: XmlElement = { name: localName(qname), qname, attrs, children: [] };
-      stack[stack.length - 1].children.push(el);
-      if (!selfClose) stack.push(el);
-      i = j + 1;
-    }
+  const p = new XmlParser();
+  p.feed(src);
+  return p.end();
+}
+
+/**
+ * Parses XML given in pieces. `onClose` sees each element when its end tag arrives; returning true
+ * drops the element from its parent, so a long list of rows can pass through without being kept.
+ */
+export class XmlParser {
+  private readonly root: XmlElement = { name: "#document", qname: "#document", attrs: {}, children: [] };
+  private readonly stack: XmlElement[] = [this.root];
+  private buf = "";
+  constructor(private readonly onClose?: (el: XmlElement, parent: XmlElement) => boolean) {}
+
+  feed(chunk: string): void {
+    this.buf = this.buf ? this.buf + chunk : chunk;
+    this.buf = this.buf.slice(this.run(this.buf, false));
   }
-  if (stack.length !== 1) throw new Error(`XML: unclosed <${stack[stack.length - 1].qname}>`);
-  const doc = root.children.find((c): c is XmlElement => typeof c !== "string");
-  if (!doc) throw new Error("XML: no root element");
-  return doc;
+
+  /** Finish; returns the root element. */
+  end(): XmlElement {
+    this.run(this.buf, true);
+    this.buf = "";
+    const stack = this.stack;
+    if (stack.length !== 1) throw new Error(`XML: unclosed <${stack[stack.length - 1].qname}>`);
+    const doc = this.root.children.find((c): c is XmlElement => typeof c !== "string");
+    if (!doc) throw new Error("XML: no root element");
+    return doc;
+  }
+
+  private close(el: XmlElement) {
+    const parent = this.stack[this.stack.length - 1];
+    if (this.onClose?.(el, parent)) parent.children.pop();
+  }
+
+  /** Parse what is complete; returns where the unparsed rest starts (all of it when final). */
+  private run(src: string, final: boolean): number {
+    const stack = this.stack;
+    let i = 0;
+    const n = src.length;
+    // A construct cut off by the end of this piece: wait for more, unless there is no more.
+    const find = (s: string, from: number) => {
+      const k = src.indexOf(s, from);
+      if (k < 0 && final) throw new Error(`XML: missing ${s}`);
+      return k;
+    };
+    while (i < n) {
+      const lt = src.indexOf("<", i);
+      if (lt < 0) {
+        // Text may continue in the next piece (and an entity may be split); keep it until a tag follows.
+        if (!final) return i;
+        pushText(stack[stack.length - 1], src.slice(i));
+        return n;
+      }
+      if (!final && lt + 9 > n) return i; // too short to tell what kind of markup this is
+      if (lt > i) pushText(stack[stack.length - 1], src.slice(i, lt));
+      i = lt;
+      if (src.startsWith("<?", lt)) {
+        const k = find("?>", lt);
+        if (k < 0) return lt;
+        i = k + 2;
+      } else if (src.startsWith("<!--", lt)) {
+        const k = find("-->", lt);
+        if (k < 0) return lt;
+        i = k + 3;
+      } else if (src.startsWith("<![CDATA[", lt)) {
+        const end = find("]]>", lt);
+        if (end < 0) return lt;
+        stack[stack.length - 1].children.push(src.slice(lt + 9, end));
+        i = end + 3;
+      } else if (src.startsWith("<!", lt)) {
+        const k = find(">", lt);
+        if (k < 0) return lt;
+        i = k + 1;
+      } else if (src[lt + 1] === "/") {
+        const end = find(">", lt);
+        if (end < 0) return lt;
+        const qname = src.slice(lt + 2, end).trim();
+        const top = stack.pop();
+        if (!top || top.qname !== qname || stack.length === 0) throw new Error(`XML: unexpected </${qname}>`);
+        this.close(top);
+        i = end + 1;
+      } else {
+        // start tag; find the closing '>' outside attribute quotes
+        let j = lt + 1;
+        let quote = "";
+        for (; j < n; j++) {
+          const c = src[j];
+          if (quote) {
+            if (c === quote) quote = "";
+          } else if (c === '"' || c === "'") quote = c;
+          else if (c === ">") break;
+        }
+        if (j >= n) {
+          if (!final) return lt;
+          throw new Error("XML: unterminated tag");
+        }
+        let body = src.slice(lt + 1, j);
+        const selfClose = body.endsWith("/");
+        if (selfClose) body = body.slice(0, -1);
+        const m = /^[^\s/>]+/.exec(body);
+        if (!m) throw new Error("XML: bad tag");
+        const qname = m[0];
+        const attrs: Record<string, string> = {};
+        const re = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
+        re.lastIndex = qname.length;
+        let a: RegExpExecArray | null;
+        while ((a = re.exec(body))) attrs[a[1]] = decodeEntities(a[3] ?? a[4]);
+        const el: XmlElement = { name: localName(qname), qname, attrs, children: [] };
+        stack[stack.length - 1].children.push(el);
+        if (selfClose) this.close(el);
+        else stack.push(el);
+        i = j + 1;
+      }
+    }
+    return n;
+  }
 }
 
 function pushText(el: XmlElement, raw: string) {
   el.children.push(decodeEntities(raw));
-}
-
-function mustFind(src: string, s: string, from: number): number {
-  const k = src.indexOf(s, from);
-  if (k < 0) throw new Error(`XML: missing ${s}`);
-  return k;
 }
 
 export const kids = (el: XmlElement, name?: string): XmlElement[] =>
