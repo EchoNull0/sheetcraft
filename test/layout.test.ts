@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Workbook, read, write, decodeAddress, decodeRange, encodeAddress, listFormula, type DataValidation, type Note, type DefinedName } from "../src/index.js";
-import { readZip } from "../src/zip.js";
+import { readZip, writeZip } from "../src/zip.js";
 
 const PY = process.env.SHEETCRAFT_PYTHON;
 const ORACLE = join(dirname(fileURLToPath(import.meta.url)), "../../test/oracle.py");
@@ -24,8 +24,8 @@ interface SheetSpec {
   name: string;
   cells: { ref: string; value: string | number }[];
   merges: string[];
-  columns: Record<string, { width?: number; hidden?: boolean }>;
-  rows: Record<string, { height?: number; hidden?: boolean }>;
+  columns: Record<string, { width?: number; hidden?: boolean; outlineLevel?: number; collapsed?: boolean }>;
+  rows: Record<string, { height?: number; hidden?: boolean; outlineLevel?: number; collapsed?: boolean }>;
   freeze: string | null; // openpyxl's form: top-left unfrozen cell
   links: Record<string, { link: string; tooltip?: string; range?: string }>;
   validations: DataValidation[];
@@ -90,7 +90,24 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
       validations: [{ ref: "B1:B3", type: "list", formula1: "Layout!$A$7:$A$10" }],
       notes: { A1: { text: "second sheet", author: "Cy" } },
     },
-    { name: "Cols", cells: [], merges: [], columns: {}, rows: {}, freeze: "C1", links: {}, validations: [], notes: {} },
+    {
+      name: "Cols",
+      cells: [{ ref: "A6", value: "total" }],
+      merges: [],
+      // Two-level groups: B:D grouped with C:D collapsed under E; rows 2-4 with 3-4 collapsed under row 5.
+      columns: {
+        B: { outlineLevel: 1 }, C: { outlineLevel: 2, hidden: true }, D: { outlineLevel: 2, hidden: true },
+        E: { outlineLevel: 1, collapsed: true }, G: { width: 15, outlineLevel: 1 }, H: { width: 15, outlineLevel: 2 },
+      },
+      rows: {
+        "2": { outlineLevel: 1 }, "3": { outlineLevel: 2, hidden: true }, "4": { outlineLevel: 2, hidden: true },
+        "5": { outlineLevel: 1, collapsed: true }, "8": { height: 20, outlineLevel: 3 },
+      },
+      freeze: "C1",
+      links: {},
+      validations: [],
+      notes: {},
+    },
   ],
   names: [
     { name: "Total", ref: "Layout!$B$2:$B$5" },
@@ -101,9 +118,18 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
   ],
 };
 
-/** A hidden column's width is not meaningful and writers fill one in (openpyxl 13, us 8.43); compare without it. */
-const hiddenNoWidth = (cols: Record<string, any>, spec: SheetSpec["columns"]) =>
-  Object.fromEntries(Object.entries(cols).map(([k, v]) => [k, spec[k]?.hidden && spec[k]?.width === undefined ? { hidden: v.hidden } : v]));
+/**
+ * A column without a custom width still needs one in the file, and writers fill one in (openpyxl 13,
+ * us 8.43) that openpyxl then reports; compare without it where the spec set none.
+ */
+const specWidthOnly = (cols: Record<string, any>, spec: SheetSpec["columns"]) =>
+  Object.fromEntries(
+    Object.entries(cols).map(([k, v]) => {
+      if (spec[k]?.width !== undefined) return [k, v];
+      const { width: _, ...rest } = v;
+      return [k, rest];
+    }),
+  );
 
 const freezeToObj = (tl: string | null) => {
   if (!tl) return undefined;
@@ -157,7 +183,7 @@ function checkWorkbook(wb: Workbook, fromOpenpyxl = false) {
     assert.deepEqual([...ws.merges].sort(), [...sh.merges].sort(), `${where} merges`);
     const cols: Record<string, unknown> = {};
     for (const [n, c] of ws.columns) cols[encodeAddress(1, n).replace(/\d+$/, "")] = c;
-    assert.deepEqual(hiddenNoWidth(cols, sh.columns), sh.columns, `${where} columns`);
+    assert.deepEqual(specWidthOnly(cols, sh.columns), sh.columns, `${where} columns`);
     assert.deepEqual(Object.fromEntries([...ws.rows].map(([n, r]) => [String(n), r])), sh.rows, `${where} rows`);
     assert.deepEqual(ws.freeze, freezeToObj(sh.freeze), `${where} freeze`);
     const links: Record<string, unknown> = {};
@@ -242,7 +268,7 @@ test("openpyxl reads the layout we write", { skip }, async () => {
   for (const sh of SPEC.sheets) {
     const got = dump.sheets.find((s: any) => s.name === sh.name);
     assert.deepEqual(got.merges, [...sh.merges].sort(), `${sh.name} merges`);
-    assert.deepEqual(hiddenNoWidth(got.columns, sh.columns), sh.columns, `${sh.name} columns`);
+    assert.deepEqual(specWidthOnly(got.columns, sh.columns), sh.columns, `${sh.name} columns`);
     assert.deepEqual(got.rows, sh.rows, `${sh.name} rows`);
     assert.equal(got.freeze, sh.freeze, `${sh.name} freeze`);
     assert.deepEqual(dropRangeLinks(got.links, sh.links), dropRangeLinks(sh.links, sh.links), `${sh.name} links`);
@@ -355,4 +381,40 @@ test("notes: each sheet gets its own comments part, drawing and shape id block",
   const wb = new Workbook();
   wb.addSheet().cell("A1").note = { text: "x".repeat(32768) };
   await assert.rejects(write(wb), /note longer than 32767/);
+});
+
+test("outline depth goes in sheetFormatPr, keeping the source's other settings", async () => {
+  const dec = new TextDecoder(), enc = new TextEncoder();
+  const files = await readZip(await write(build()));
+  const cols = dec.decode(files.get("xl/worksheets/sheet3.xml")!);
+  assert.match(cols, /<sheetFormatPr defaultRowHeight="15" outlineLevelRow="3" outlineLevelCol="2"\/><cols>/);
+  assert.match(cols, /<col min="3" max="4" width="8.43" hidden="1" outlineLevel="2"\/>/, "same group shares a <col>");
+  assert.match(cols, /<row r="5" outlineLevel="1" collapsed="1">/);
+  assert.doesNotMatch(dec.decode(files.get("xl/worksheets/sheet1.xml")!), /sheetFormatPr/, "no outline, no source: none");
+
+  // A source sheet with its own sheetFormatPr: other attributes stay, depths follow the model.
+  const patched = cols
+    .replace("<worksheet ", '<worksheet xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" ')
+    .replace(/<sheetFormatPr[^>]*\/>/, '<sheetFormatPr baseColWidth="10" defaultRowHeight="16" outlineLevelRow="7" x14ac:dyDescent="0.2"/>')
+    .replace(/(<row r="8"[^>]*outlineLevel=")3"/, '$19"');
+  assert.match(patched, /<row r="8"[^>]*outlineLevel="9"/);
+  files.set("xl/worksheets/sheet3.xml", enc.encode(patched));
+  const wb = await read(await writeZip([...files].map(([name, data]) => ({ name, data }))));
+  assert.deepEqual(wb.sheet("Cols")!.rows.get(8), { height: 20 }, "level outside 1-7 is ignored");
+  const sheet3 = async () => dec.decode((await readZip(await write(wb))).get("xl/worksheets/sheet3.xml")!);
+  for (const r of wb.sheet("Cols")!.rows.values()) delete r.outlineLevel;
+  const out = await sheet3();
+  assert.match(out, /<sheetFormatPr baseColWidth="10" defaultRowHeight="16" x14ac:dyDescent="0.2" outlineLevelCol="2"\/>/);
+  assert.equal(out.match(/<sheetFormatPr/g)!.length, 1);
+  for (const c of wb.sheet("Cols")!.columns.values()) delete c.outlineLevel;
+  assert.match(await sheet3(), /<sheetFormatPr baseColWidth="10" defaultRowHeight="16" x14ac:dyDescent="0.2"\/>/, "kept with no outline");
+
+  for (const bad of [8, -1, 1.5]) {
+    const w = new Workbook();
+    w.addSheet().row(2).outlineLevel = bad;
+    await assert.rejects(write(w), /bad row outline level/, String(bad));
+    const c = new Workbook();
+    c.addSheet().column("B").outlineLevel = bad;
+    await assert.rejects(write(c), /bad column outline level/, String(bad));
+  }
 });

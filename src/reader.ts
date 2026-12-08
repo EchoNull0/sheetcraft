@@ -71,10 +71,15 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     for (const rowEl of kids(data, "row")) {
       rowNum = rowEl.attrs.r ? Number(rowEl.attrs.r) : rowNum + 1;
       const ht = rowEl.attrs.ht;
-      if ((ht !== undefined && bool(rowEl.attrs.customHeight)) || bool(rowEl.attrs.hidden)) {
+      const custom = ht !== undefined && bool(rowEl.attrs.customHeight);
+      const level = outlineLevel(rowEl.attrs.outlineLevel);
+      const collapsed = bool(rowEl.attrs.collapsed);
+      if (custom || bool(rowEl.attrs.hidden) || level || collapsed) {
         const info = ws.row(rowNum);
-        if (ht !== undefined && bool(rowEl.attrs.customHeight)) info.height = Number(ht);
+        if (custom) info.height = Number(ht);
         if (bool(rowEl.attrs.hidden)) info.hidden = true;
+        if (level) info.outlineLevel = level;
+        if (collapsed) info.collapsed = true;
       }
       let colNum = 0;
       for (const c of kids(rowEl, "c")) {
@@ -169,18 +174,28 @@ function readNotes(files: Map<string, Uint8Array>, rels: Map<string, Rel>, ws: W
   }
 }
 
+/** An outline level attribute: 1-7, anything else (absent, 0, junk) as undefined. */
+function outlineLevel(v: string | undefined): number | undefined {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= 7 ? n : undefined;
+}
+
 /** Column widths, frozen panes and merged cells. */
 function readLayout(doc: XmlElement, ws: Worksheet) {
   const cols = kid(doc, "cols");
   for (const c of cols ? kids(cols, "col") : []) {
     const custom = bool(c.attrs.customWidth) && c.attrs.width !== undefined;
     const hidden = bool(c.attrs.hidden);
-    if (!custom && !hidden) continue;
+    const level = outlineLevel(c.attrs.outlineLevel);
+    const collapsed = bool(c.attrs.collapsed);
+    if (!custom && !hidden && !level && !collapsed) continue;
     const min = Number(c.attrs.min), max = Math.min(Number(c.attrs.max), 16384);
     for (let n = min; n <= max; n++) {
       const info = ws.column(n);
       if (custom) info.width = Number(c.attrs.width);
       if (hidden) info.hidden = true;
+      if (level) info.outlineLevel = level;
+      if (collapsed) info.collapsed = true;
     }
   }
   const view = kid(kid(doc, "sheetViews") ?? doc, "sheetView");

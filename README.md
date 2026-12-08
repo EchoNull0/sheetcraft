@@ -44,6 +44,8 @@ ws.merge("A1:C1");
 ws.column("B").width = 20;              // or ws.column(2)
 ws.column("C").hidden = true;
 ws.row(1).height = 30;                   // points
+for (const r of [3, 4]) Object.assign(ws.row(r), { outlineLevel: 1, hidden: true });
+ws.row(5).collapsed = true;              // rows 3-4 grouped and folded under row 5
 ws.freeze = { rows: 1, cols: 0 };        // keep the header row in view
 ws.cell("A2").hyperlink = "https://example.com";
 ws.cell("A3").hyperlink = "#Summary!B2"; // a place in the workbook
@@ -73,7 +75,7 @@ Cell values: text, numbers, booleans, dates, error values, formulas (text and ca
 
 Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
 
-Layout: merged cells, column widths and hidden columns, row heights and hidden rows, frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
+Layout: merged cells, column widths and hidden columns, row heights and hidden rows, row and column groups (`outlineLevel`, `collapsed`), frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
 
 Notes (Excel's classic cell comments): text and author. Rich text inside a note is read as plain text.
 
@@ -81,7 +83,7 @@ Data validation: lists, whole and decimal numbers, dates, times, text length, cu
 
 Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, conditional formatting, autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
-Not kept yet: rich text in cells, threaded comments, form controls on a sheet that also has notes, outline levels of rows and columns, named cell styles.
+Not kept yet: rich text in cells, threaded comments, form controls on a sheet that also has notes, named cell styles.
 
 Planned: streaming for large files and an exceljs-compatible layer.
 

@@ -58,12 +58,20 @@ export interface ColumnInfo {
   /** Width in characters of the default font's digit, as Excel shows it. */
   width?: number;
   hidden?: boolean;
+  /** Group level 1-7 (Data ▸ Group); undefined means not grouped. */
+  outlineLevel?: number;
+  /** Set on the column after a collapsed group (its summary column); the grouped columns are also hidden. */
+  collapsed?: boolean;
 }
 
 export interface RowInfo {
   /** Height in points. */
   height?: number;
   hidden?: boolean;
+  /** Group level 1-7 (Data ▸ Group); undefined means not grouped. */
+  outlineLevel?: number;
+  /** Set on the row below a collapsed group (its summary row); the grouped rows are also hidden. */
+  collapsed?: boolean;
 }
 
 export type ValidationType = "any" | "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom";

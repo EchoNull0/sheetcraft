@@ -1,4 +1,4 @@
-import { CellError, type Cell, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
+import { CellError, type Cell, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange } from "./address.js";
 import { escapeAttr, escapeText, kids, type XmlElement } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
@@ -150,17 +150,49 @@ function rowAttrs(info: RowInfo | undefined): string {
   let a = "";
   if (info.height !== undefined) a += ` ht="${fmtNum(info.height, "row height")}" customHeight="1"`;
   if (info.hidden) a += ` hidden="1"`;
+  a += outlineAttrs(info, "row");
   return a;
 }
 
+function outlineAttrs(info: RowInfo | ColumnInfo, what: string): string {
+  let a = "";
+  const l = info.outlineLevel;
+  if (l !== undefined && l !== 0) {
+    if (!Number.isInteger(l) || l < 0 || l > 7) throw new Error(`bad ${what} outline level: ${l} (0-7)`);
+    a += ` outlineLevel="${l}"`;
+  }
+  if (info.collapsed) a += ` collapsed="1"`;
+  return a;
+}
+
+/** Deepest row and column group levels; Excel draws the outline bar only as wide as these say. */
+function outlineDepth(ws: Worksheet): { row: number; col: number } {
+  let row = 0, col = 0;
+  for (const r of ws.rows.values()) row = Math.max(row, r.outlineLevel ?? 0);
+  for (const c of ws.columns.values()) col = Math.max(col, c.outlineLevel ?? 0);
+  return { row, col };
+}
+
+/** <sheetFormatPr>: the source's, if any, with outline depths set from ours. */
+function sheetFormatPr(ws: Worksheet, src: XmlElement | undefined): XmlElement | undefined {
+  const { row, col } = outlineDepth(ws);
+  if (!src && !row && !col) return undefined;
+  const attrs: Record<string, string> = { ...(src?.attrs ?? { defaultRowHeight: "15" }) };
+  delete attrs.outlineLevelRow;
+  delete attrs.outlineLevelCol;
+  if (row) attrs.outlineLevelRow = String(row);
+  if (col) attrs.outlineLevelCol = String(col);
+  return { name: "sheetFormatPr", qname: src?.qname ?? "sheetFormatPr", attrs, children: src?.children ?? [] };
+}
+
 function colsXml(ws: Worksheet): string {
-  const cols = [...ws.columns].filter(([, c]) => c.width !== undefined || c.hidden).sort(([a], [b]) => a - b);
+  const cols = [...ws.columns].filter(([, c]) => c.width !== undefined || c.hidden || outlineAttrs(c, "column")).sort(([a], [b]) => a - b);
   if (!cols.length) return "";
   // Neighbouring columns with the same settings share one <col min max>.
   const groups: { min: number; max: number; c: (typeof cols)[number][1] }[] = [];
   for (const [n, c] of cols) {
     const g = groups[groups.length - 1];
-    if (g && g.max === n - 1 && g.c.width === c.width && !!g.c.hidden === !!c.hidden) g.max = n;
+    if (g && g.max === n - 1 && g.c.width === c.width && !!g.c.hidden === !!c.hidden && outlineAttrs(g.c, "column") === outlineAttrs(c, "column")) g.max = n;
     else groups.push({ min: n, max: n, c });
   }
   const items = groups.map(({ min, max, c }) => {
@@ -169,6 +201,7 @@ function colsXml(ws: Worksheet): string {
     a += ` width="${c.width !== undefined ? fmtNum(c.width, "column width") : "8.43"}"`;
     if (c.width !== undefined) a += ` customWidth="1"`;
     if (c.hidden) a += ` hidden="1"`;
+    a += outlineAttrs(c, "column");
     return `<col${a}/>`;
   });
   return `<cols>${items.join("")}</cols>`;
@@ -292,6 +325,9 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   const gen: Record<string, string> = {
     dimension: `<dimension ref="${ws.dimension ?? "A1"}"/>`,
     sheetViews: sheetViewsXml(ws, src),
+    sheetFormatPr: ((el) => (el ? serialize(el, src?.ns ?? new Map()) : ""))(
+      sheetFormatPr(ws, src?.carried.find((c) => c.el.name === "sheetFormatPr")?.el),
+    ),
     cols: colsXml(ws),
     sheetData: `<sheetData>${parts.join("")}</sheetData>`,
     mergeCells: ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "",
@@ -306,7 +342,9 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   if (src) {
     kept = new RelMap(src.pkg, src.rels, links.length + (notes.length ? 2 : 0) + 1);
     // The source's VML drawing holds its note boxes; we draw ours. Without notes it may hold form controls: keep it.
-    const carried = src.carried.filter((c) => !(c.el.name === "legacyDrawing" && (notes.length || src.hadNotes)));
+    const carried = src.carried.filter(
+      (c) => c.el.name !== "sheetFormatPr" && !(c.el.name === "legacyDrawing" && (notes.length || src.hadNotes)),
+    );
     keptXml = carriedXml(carried, src.ns, kept.map);
   }
   const xml =

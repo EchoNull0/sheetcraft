@@ -128,13 +128,15 @@ def style_in(cell, st):
 def layout_out(ws):
     cols = {}
     for cd in ws.column_dimensions.values():
-        if not (cd.customWidth or cd.hidden):
+        if not (cd.customWidth or cd.hidden or cd.outline_level or cd.collapsed):
             continue
         for n in range(cd.min or 1, (cd.max or cd.min or 1) + 1):
-            cols[get_column_letter(n)] = drop_none({"width": cd.width if cd.customWidth else None, "hidden": cd.hidden})
+            cols[get_column_letter(n)] = drop_none({"width": cd.width if cd.customWidth else None, "hidden": cd.hidden,
+                                                    "outlineLevel": cd.outline_level or None, "collapsed": cd.collapsed})
     rows = {}
     for n, rd in ws.row_dimensions.items():
-        info = drop_none({"height": rd.height if rd.customHeight else None, "hidden": rd.hidden})
+        info = drop_none({"height": rd.height if rd.customHeight else None, "hidden": rd.hidden,
+                          "outlineLevel": rd.outline_level or None, "collapsed": rd.collapsed})
         if info:
             rows[str(n)] = info
     links = {}
@@ -192,12 +194,16 @@ def layout_in(ws, sh):
             cd.width = info["width"]
         if info.get("hidden"):
             cd.hidden = True
+        cd.outline_level = info.get("outlineLevel", 0)
+        cd.collapsed = info.get("collapsed", False)
     for n, info in sh.get("rows", {}).items():
         rd = ws.row_dimensions[int(n)]
         if "height" in info:
             rd.height = info["height"]
         if info.get("hidden"):
             rd.hidden = True
+        rd.outline_level = info.get("outlineLevel", 0)
+        rd.collapsed = info.get("collapsed", False)
     if sh.get("freeze"):
         ws.freeze_panes = sh["freeze"]
     for ref, info in sh.get("links", {}).items():
