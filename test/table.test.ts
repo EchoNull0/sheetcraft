@@ -44,7 +44,7 @@ function sample(): Workbook {
     columns: [
       { name: "Item", totalsRowLabel: "Total" },
       { name: "Qty", totalsRowFunction: "sum" },
-      "Price",
+      { name: "Price", hiddenButton: true },
       { name: "Amount", formula: "Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]", totalsRowFunction: "custom", totalsRowFormula: "SUM(Orders[Amount])" },
     ],
     style: { name: "TableStyleLight9", showFirstColumn: true, showLastColumn: false, showRowStripes: false, showColumnStripes: true },
@@ -67,7 +67,7 @@ const expected = {
       columns: [
         { name: "Item", totalsRowLabel: "Total" },
         { name: "Qty", totalsRowFunction: "sum" },
-        { name: "Price" },
+        { name: "Price", hiddenButton: true },
         { name: "Amount", formula: "Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]", totalsRowFunction: "custom", totalsRowFormula: "SUM(Orders[Amount])" },
       ],
       style: { name: "TableStyleLight9", showFirstColumn: true, showLastColumn: false, showRowStripes: false, showColumnStripes: true },
@@ -112,7 +112,7 @@ test("addTable fills header and totals cells; tables survive our own round trip"
   const sheet2 = dec.decode(files.get("xl/worksheets/sheet2.xml")!);
   assert.match(sheet2, /<tableParts count="2"><tablePart r:id="rId1"\/><tablePart r:id="rId2"\/><\/tableParts><\/worksheet>$/);
   const t1 = dec.decode(files.get("xl/tables/table1.xml")!);
-  assert.match(t1, /<autoFilter ref="A1:D4"\/>/);
+  assert.match(t1, /<autoFilter ref="A1:D4"><filterColumn colId="0" hiddenButton="0"\/><filterColumn colId="1" hiddenButton="0"\/><filterColumn colId="2" hiddenButton="1"\/><filterColumn colId="3" hiddenButton="0"\/><\/autoFilter>/);
   assert.doesNotMatch(dec.decode(files.get("xl/tables/table3.xml")!), /autoFilter/);
   assert.match(dec.decode(files.get("xl/tables/table2.xml")!), /headerRowCount="0" totalsRowShown="0"/);
 });
@@ -244,6 +244,20 @@ test("what we do not model is kept: filters, sorting, area styles, extensions", 
   assert.match(t2, /<autoFilter ref="A1:B3"\/>/);
   assert.doesNotMatch(t2, /sortState/);
   assert.match(t2, /altText="Kept"/);
+
+  // Hidden filter buttons: set on a kept filter column, added for a new one, gone when cleared.
+  const hb = await read(once);
+  const ht = hb.sheet("S")!.tables[0];
+  assert.equal(ht.columns[0].hiddenButton, undefined);
+  ht.columns[0].hiddenButton = true;
+  ht.columns[1].hiddenButton = true;
+  const t3h = dec.decode((await readZip(await write(hb))).get("xl/tables/table1.xml")!);
+  assert.match(t3h, /<autoFilter ref="A1:B4"><filterColumn colId="0" hiddenButton="1"><filters><filter val="2"\/><\/filters><\/filterColumn><filterColumn colId="1" hiddenButton="1"\/><\/autoFilter>/);
+  const hb2 = await read(await write(hb));
+  assert.deepEqual(hb2.sheet("S")!.tables[0].columns.map((c) => c.hiddenButton), [true, true]);
+  for (const c of hb2.sheet("S")!.tables[0].columns) delete c.hiddenButton;
+  const t4 = dec.decode((await readZip(await write(hb2))).get("xl/tables/table1.xml")!);
+  assert.match(t4, /<autoFilter ref="A1:B4"><filterColumn colId="0"><filters><filter val="2"\/><\/filters><\/filterColumn><\/autoFilter>/);
 
   // Into another workbook: style ids would point at that workbook's styles, so they go.
   const other = new Workbook();

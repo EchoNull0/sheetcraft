@@ -8,6 +8,7 @@ import * as core from "./index.js";
 import { cellsByRow, validateSheetName } from "./workbook.js";
 import { colToName, decodeAddress, decodeRange, encodeAddress, encodeRange, MAX_COLS, MAX_ROWS, nameToCol, rangesOverlap } from "./address.js";
 import { translateFormula } from "./formula.js";
+import { totalsFormula } from "./table.js";
 
 // ---------------------------------------------------------------- types, as exceljs names them
 
@@ -1147,6 +1148,40 @@ export class Worksheet {
     return out;
   }
 
+
+  // ---- tables
+
+  /**
+   * Add a table at `ref` (its top-left cell), writing its header, rows and totals into the cells.
+   * Defaults as in exceljs: a header row, no totals row, TableStyleMedium2 without stripes, filter
+   * buttons hidden unless a column has `filterButton: true`.
+   */
+  addTable(model: TableProperties): Table {
+    for (const t of this.sheetcraft.tables) if (t.name.toLowerCase() === String(model.name).toLowerCase()) throw new Error(`duplicate table name: "${model.name}"`);
+    const t = new Table(this, model);
+    t.store();
+    this.sheetcraft.tables.push(t.sheetcraft);
+    return t;
+  }
+  getTable(name: string): Table | undefined {
+    const t = this.sheetcraft.tables.find((x) => x.name === name);
+    return t && this.tableOf(t);
+  }
+  getTables(): Table[] {
+    return this.sheetcraft.tables.map((t) => this.tableOf(t));
+  }
+  /** Remove a table; its cells stay. */
+  removeTable(name: string): void {
+    const i = this.sheetcraft.tables.findIndex((x) => x.name === name);
+    if (i >= 0) this.sheetcraft.tables.splice(i, 1);
+  }
+  /** @internal */
+  tableOf(t: core.Table): Table {
+    let w = tableWrappers.get(t);
+    if (!w) tableWrappers.set(t, (w = Table.fromCore(this, t)));
+    return w;
+  }
+
   /** Sheet views; the first one's frozen panes are kept (`{ state: "frozen", xSplit, ySplit }`). */
   get views(): WorksheetView[] {
     const f = this.sheetcraft.freeze;
@@ -1583,6 +1618,442 @@ const pictureImage = new WeakMap<core.Picture, number>();
 /** One-cell anchors made without an editAs, which exceljs leaves unset until the file is read back. */
 const unsetEditAs = new WeakSet<core.PictureAnchor>();
 /** Bytes still to be read from a file before writing, by the placeholder pictures hold. */
+// ---------------------------------------------------------------- tables
+
+export type TableTotalsFunction = "none" | "average" | "countNums" | "count" | "max" | "min" | "stdDev" | "var" | "sum" | "custom";
+
+export interface TableColumnProperties {
+  name: string;
+  /** Show this column's filter button. */
+  filterButton?: boolean;
+  totalsRowLabel?: string;
+  totalsRowFunction?: TableTotalsFunction;
+  /** The formula of a "custom" totals function, without "="; validate() fills it in for the others. */
+  totalsRowFormula?: string | null;
+  /** The value shown in the totals cell until Excel calculates it. */
+  totalsRowResult?: CellFormulaValue["result"];
+  /** A style given to the column's cells when the table is stored. */
+  style?: Style;
+}
+
+export interface TableStyleProperties {
+  theme?: string | null;
+  showFirstColumn?: boolean;
+  showLastColumn?: boolean;
+  showRowStripes?: boolean;
+  showColumnStripes?: boolean;
+}
+
+export interface TableProperties {
+  name: string;
+  displayName?: string;
+  /** The top-left cell. */
+  ref: string;
+  headerRow?: boolean;
+  totalsRow?: boolean;
+  style?: TableStyleProperties;
+  columns: TableColumnProperties[];
+  rows: CellValue[][];
+}
+
+/** The table model as exceljs keeps it, with the ranges worked out by validate(). */
+export interface TableModel extends TableProperties {
+  tableRef?: string;
+  autoFilterRef?: string;
+}
+
+const tableWrappers = new WeakMap<core.Table, Table>();
+
+export class TableColumn {
+  /** @internal */
+  constructor(
+    readonly table: Table,
+    readonly column: TableColumnProperties,
+    readonly index: number,
+  ) {}
+  #set<K extends keyof TableColumnProperties>(k: K, v: TableColumnProperties[K]) {
+    this.table.cacheState();
+    this.column[k] = v;
+  }
+  get name() {
+    return this.column.name;
+  }
+  set name(v: string) {
+    this.#set("name", v);
+  }
+  get filterButton() {
+    return this.column.filterButton;
+  }
+  set filterButton(v: boolean | undefined) {
+    this.column.filterButton = v;
+    this.table.dirty = true;
+  }
+  get style() {
+    return this.column.style;
+  }
+  set style(v: Style | undefined) {
+    this.column.style = v;
+  }
+  get totalsRowLabel() {
+    return this.column.totalsRowLabel;
+  }
+  set totalsRowLabel(v: string | undefined) {
+    this.#set("totalsRowLabel", v);
+  }
+  get totalsRowFunction() {
+    return this.column.totalsRowFunction;
+  }
+  set totalsRowFunction(v: TableTotalsFunction | undefined) {
+    this.#set("totalsRowFunction", v);
+  }
+  get totalsRowResult() {
+    return this.column.totalsRowResult;
+  }
+  set totalsRowResult(v: CellFormulaValue["result"]) {
+    this.#set("totalsRowResult", v);
+  }
+  get totalsRowFormula() {
+    return this.column.totalsRowFormula;
+  }
+  set totalsRowFormula(v: string | null | undefined) {
+    this.#set("totalsRowFormula", v);
+  }
+}
+
+const TOTALS = new Set(["none", "average", "countNums", "count", "max", "min", "stdDev", "var", "sum", "custom"]);
+
+/**
+ * A table: a sheetcraft table (`.sheetcraft`) with the exceljs model and methods. Changes to rows,
+ * columns, ref, header and totals rows reach the cells on commit(), as in exceljs.
+ */
+export class Table {
+  /** @internal */
+  table: TableModel;
+  /** The sheetcraft table underneath. */
+  readonly sheetcraft: core.Table;
+  /** @internal The model has changes the sheetcraft table has not had yet. */
+  dirty = false;
+  #cache?: { ref: string; width: number; tableHeight: number };
+
+  /** @internal */
+  constructor(
+    readonly worksheet: Worksheet,
+    model: TableProperties,
+    t?: core.Table,
+  ) {
+    this.table = model;
+    // A table read from a file is taken as it is, as exceljs does; a new one gets defaults.
+    if (!t) this.validate();
+    this.sheetcraft = t ?? { name: model.name, ref: this.table.tableRef!, columns: [] };
+    tableWrappers.set(this.sheetcraft, this);
+    if (!t) this.sync();
+  }
+
+  /** @internal A table read from a file or made with the sheetcraft API. */
+  static fromCore(ws: Worksheet, t: core.Table): Table {
+    const r = decodeRange(t.ref);
+    const header = t.headerRow !== false;
+    const totals = t.totalsRow === true;
+    const buttons = header && t.autoFilter !== false;
+    const model: TableModel = {
+      name: t.name,
+      displayName: t.name,
+      ref: encodeAddress(r.top, r.left),
+      headerRow: header,
+      totalsRow: totals,
+      style: {
+        theme: t.style?.name ?? null,
+        showFirstColumn: !!t.style?.showFirstColumn,
+        showLastColumn: !!t.style?.showLastColumn,
+        showRowStripes: !!t.style?.showRowStripes,
+        showColumnStripes: !!t.style?.showColumnStripes,
+      },
+      columns: t.columns.map((c) =>
+        defined({
+          name: c.name,
+          filterButton: buttons && !c.hiddenButton,
+          totalsRowLabel: c.totalsRowLabel,
+          totalsRowFunction: c.totalsRowFunction,
+          totalsRowFormula: c.totalsRowFunction === "custom" ? c.totalsRowFormula : undefined,
+        }),
+      ),
+      rows: [],
+      tableRef: encodeRange(r),
+    };
+    if (buttons) model.autoFilterRef = encodeRange({ ...r, bottom: r.bottom - (totals ? 1 : 0) });
+    const w = new Table(ws, model, t);
+    w.table.rows = w.#cellRows(r.top + (header ? 1 : 0), r.bottom - (totals ? 1 : 0), r.left);
+    return w;
+  }
+
+  #cellRows(top: number, bottom: number, left: number): CellValue[][] {
+    const rows: CellValue[][] = [];
+    for (let i = top; i <= bottom; i++)
+      rows.push(this.table.columns.map((_, j) => (this.worksheet.sheetcraft.getCell(i, left + j) ? this.worksheet.getCell(i, left + j).value : null)));
+    return rows;
+  }
+
+  /** The formula of a column's totals cell, or null. */
+  getFormula(column: TableColumnProperties): string | null {
+    if (column.totalsRowFunction === "none" || column.totalsRowFunction === undefined) return null;
+    if (!TOTALS.has(column.totalsRowFunction)) throw new Error(`Invalid Totals Row Function: ${column.totalsRowFunction}`);
+    return totalsFormula(this.table.name, { name: column.name, totalsRowFunction: column.totalsRowFunction, totalsRowFormula: column.totalsRowFormula ?? undefined }) ?? null;
+  }
+
+  get width(): number {
+    return this.table.columns.length;
+  }
+  get height(): number {
+    return this.table.rows.length;
+  }
+  get filterHeight(): number {
+    return this.height + (this.table.headerRow ? 1 : 0);
+  }
+  get tableHeight(): number {
+    return this.filterHeight + (this.table.totalsRow ? 1 : 0);
+  }
+
+  /** Fill in defaults and work out the ranges; throws if the model is incomplete. */
+  validate(): void {
+    const t = this.table;
+    const assign = <O extends object, K extends keyof O>(o: O, k: K, v: O[K]) => {
+      if (o[k] === undefined) o[k] = v;
+    };
+    assign(t, "headerRow", true);
+    assign(t, "totalsRow", false);
+    assign(t, "style", {});
+    assign(t.style!, "theme", "TableStyleMedium2");
+    assign(t.style!, "showFirstColumn", false);
+    assign(t.style!, "showLastColumn", false);
+    assign(t.style!, "showRowStripes", false);
+    assign(t.style!, "showColumnStripes", false);
+    if (!t.ref) throw new Error("Table must have ref");
+    if (!t.columns) throw new Error("Table must have column definitions");
+    if (!t.rows) throw new Error("Table must have row definitions");
+    const { row, col } = decodeAddress(t.ref.replace(/\$/g, ""));
+    const { width, filterHeight, tableHeight } = this;
+    t.autoFilterRef = encodeRange({ top: row, left: col, bottom: row + filterHeight - 1, right: col + width - 1 });
+    t.tableRef = encodeRange({ top: row, left: col, bottom: row + tableHeight - 1, right: col + width - 1 });
+    t.columns.forEach((c, i) => {
+      if (!c.name) throw new Error(`Column ${i} must have a name`);
+      if (i === 0) assign(c, "totalsRowLabel", "Total");
+      else {
+        assign(c, "totalsRowFunction", "none");
+        c.totalsRowFormula = this.getFormula(c);
+      }
+    });
+  }
+
+  /** @internal Bring the sheetcraft table up to date with the model. */
+  sync(): void {
+    const t = this.table, c = this.sheetcraft;
+    c.name = t.name;
+    c.ref = t.tableRef!;
+    if (t.headerRow) delete c.headerRow;
+    else c.headerRow = false;
+    if (t.totalsRow) c.totalsRow = true;
+    else delete c.totalsRow;
+    // No column shows a button: no filter at all, rather than one with every button hidden.
+    if (t.columns.some((m) => m.filterButton)) delete c.autoFilter;
+    else c.autoFilter = false;
+    const old = c.columns;
+    c.columns = t.columns.map((m, i) => {
+      // keep what the model does not hold (a calculated column's formula, …) when the column is the one read
+      const prev = old[i]?.name === m.name ? old[i] : undefined;
+      const out: core.TableColumn = prev ? { ...prev } : { name: m.name };
+      out.name = m.name;
+      delete out.totalsRowFunction;
+      delete out.totalsRowFormula;
+      delete out.totalsRowLabel;
+      delete out.hiddenButton;
+      if (m.totalsRowFunction && m.totalsRowFunction !== "none") out.totalsRowFunction = m.totalsRowFunction;
+      if (m.totalsRowFunction === "custom" && m.totalsRowFormula) out.totalsRowFormula = m.totalsRowFormula;
+      if (m.totalsRowLabel !== undefined) out.totalsRowLabel = m.totalsRowLabel;
+      if (!m.filterButton && c.autoFilter !== false) out.hiddenButton = true;
+      return out;
+    });
+    const s = t.style ?? {};
+    c.style = defined({
+      name: s.theme ?? undefined,
+      showFirstColumn: !!s.showFirstColumn,
+      showLastColumn: !!s.showLastColumn,
+      showRowStripes: !!s.showRowStripes,
+      showColumnStripes: !!s.showColumnStripes,
+    });
+    this.dirty = false;
+  }
+
+  /** Write the header, rows and totals into the sheet's cells. */
+  store(): void {
+    const t = this.table, ws = this.worksheet;
+    const { row, col } = decodeAddress(t.ref.replace(/\$/g, ""));
+    const put = (cell: Cell, style: Style | undefined) => {
+      if (style) for (const k of Object.keys(style) as (keyof Style)[]) (cell as Style)[k] = style[k] as never;
+    };
+    let n = row;
+    if (t.headerRow) {
+      t.columns.forEach((c, j) => {
+        const cell = ws.getCell(n, col + j);
+        cell.value = c.name;
+        put(cell, c.style);
+      });
+      n++;
+    }
+    for (const data of t.rows) {
+      data.forEach((v, j) => {
+        const cell = ws.getCell(n, col + j);
+        cell.value = v;
+        put(cell, t.columns[j]?.style);
+      });
+      n++;
+    }
+    if (t.totalsRow) {
+      t.columns.forEach((c, j) => {
+        const cell = ws.getCell(n, col + j);
+        if (j === 0) cell.value = c.totalsRowLabel ?? null;
+        else {
+          const f = this.getFormula(c);
+          cell.value = f !== null ? ({ formula: f, result: c.totalsRowResult } as CellFormulaValue) : null;
+        }
+        put(cell, c.style);
+      });
+    }
+    this.sync();
+  }
+
+  get model(): TableModel {
+    return this.table;
+  }
+  set model(m: TableModel) {
+    this.table = m;
+    this.dirty = true;
+  }
+
+  /** @internal Remember the footprint before a change, and the rows as the cells hold them now. */
+  cacheState(): void {
+    if (this.#cache) return;
+    const r = decodeRange(this.sheetcraft.ref);
+    this.table.rows = this.#cellRows(r.top + (this.table.headerRow ? 1 : 0), r.bottom - (this.table.totalsRow ? 1 : 0), r.left);
+    this.#cache = { ref: this.ref, width: this.width, tableHeight: this.tableHeight };
+    this.dirty = true;
+  }
+
+  /** Apply changes to rows, columns, ref, header or totals row to the sheet. */
+  commit(): void {
+    const cache = this.#cache;
+    if (!cache) return;
+    this.validate();
+    const at = decodeAddress(cache.ref.replace(/\$/g, ""));
+    const clear = (i: number, j: number) => {
+      if (this.worksheet.sheetcraft.getCell(at.row + i, at.col + j)) this.worksheet.getCell(at.row + i, at.col + j).value = null;
+    };
+    if (this.ref !== cache.ref) {
+      for (let i = 0; i < cache.tableHeight; i++) for (let j = 0; j < cache.width; j++) clear(i, j);
+    } else {
+      for (let i = this.tableHeight; i < cache.tableHeight; i++) for (let j = 0; j < cache.width; j++) clear(i, j);
+      for (let i = 0; i < this.tableHeight; i++) for (let j = this.width; j < cache.width; j++) clear(i, j);
+    }
+    this.#cache = undefined;
+    this.store();
+  }
+
+  /** Add a row of values, at the end or before data row `rowNumber` (0-based). */
+  addRow(values: CellValue[], rowNumber?: number): void {
+    this.cacheState();
+    if (rowNumber === undefined) this.table.rows.push(values);
+    else this.table.rows.splice(rowNumber, 0, values);
+  }
+  removeRows(rowIndex: number, count = 1): void {
+    this.cacheState();
+    this.table.rows.splice(rowIndex, count);
+  }
+  getColumn(colIndex: number): TableColumn {
+    return new TableColumn(this, this.table.columns[colIndex], colIndex);
+  }
+  /** Add a column with its values, at the right or at `colIndex`. */
+  addColumn(column: TableColumnProperties, values: CellValue[], colIndex?: number): void {
+    this.cacheState();
+    if (colIndex === undefined) {
+      this.table.columns.push(column);
+      this.table.rows.forEach((r, i) => r.push(values[i]));
+    } else {
+      this.table.columns.splice(colIndex, 0, column);
+      this.table.rows.forEach((r, i) => r.splice(colIndex, 0, values[i]));
+    }
+  }
+  removeColumns(colIndex: number, count = 1): void {
+    this.cacheState();
+    this.table.columns.splice(colIndex, count);
+    this.table.rows.forEach((r) => r.splice(colIndex, count));
+  }
+
+  get ref(): string {
+    return this.table.ref;
+  }
+  set ref(v: string) {
+    this.cacheState();
+    this.table.ref = v;
+  }
+  get name(): string {
+    return this.table.name;
+  }
+  set name(v: string) {
+    this.table.name = v;
+    this.dirty = true;
+  }
+  get displayName(): string {
+    return this.table.displayName ?? this.table.name;
+  }
+  get headerRow(): boolean {
+    return !!this.table.headerRow;
+  }
+  set headerRow(v: boolean) {
+    this.cacheState();
+    this.table.headerRow = v;
+  }
+  get totalsRow(): boolean {
+    return !!this.table.totalsRow;
+  }
+  set totalsRow(v: boolean) {
+    this.cacheState();
+    this.table.totalsRow = v;
+  }
+  get theme(): string | null | undefined {
+    return this.table.style?.theme;
+  }
+  set theme(v: string | null | undefined) {
+    this.#style().theme = v;
+  }
+  get showFirstColumn(): boolean {
+    return !!this.table.style?.showFirstColumn;
+  }
+  set showFirstColumn(v: boolean) {
+    this.#style().showFirstColumn = v;
+  }
+  get showLastColumn(): boolean {
+    return !!this.table.style?.showLastColumn;
+  }
+  set showLastColumn(v: boolean) {
+    this.#style().showLastColumn = v;
+  }
+  get showRowStripes(): boolean {
+    return !!this.table.style?.showRowStripes;
+  }
+  set showRowStripes(v: boolean) {
+    this.#style().showRowStripes = v;
+  }
+  get showColumnStripes(): boolean {
+    return !!this.table.style?.showColumnStripes;
+  }
+  set showColumnStripes(v: boolean) {
+    this.#style().showColumnStripes = v;
+  }
+  #style(): TableStyleProperties {
+    this.dirty = true;
+    return (this.table.style ??= {});
+  }
+}
+
 const pendingFiles = new WeakMap<Uint8Array, string>();
 
 function rangeOf(args: (string | number)[]): string {
@@ -1619,7 +2090,7 @@ class Xlsx {
   }
   /** The workbook as .xlsx bytes (a Buffer in Node). */
   async writeBuffer(): Promise<Uint8Array> {
-    await this.workbook.loadImageFiles();
+    await this.workbook.beforeWrite();
     return asBuffer(await core.write(this.workbook.sheetcraft));
   }
   async readFile(path: string): Promise<Workbook> {
@@ -1628,7 +2099,7 @@ class Xlsx {
   }
   async writeFile(path: string): Promise<void> {
     const fs = await import("node:fs/promises");
-    await this.workbook.loadImageFiles();
+    await this.workbook.beforeWrite();
     await fs.writeFile(path, await core.write(this.workbook.sheetcraft));
   }
   /** Read from a stream. */
@@ -1726,8 +2197,13 @@ export class Workbook {
     pictureImage.set(p, id);
     return id;
   }
-  /** @internal Read image files added by filename into the pictures that use them. */
-  async loadImageFiles(): Promise<void> {
+  /** @internal Bring tables changed through the exceljs model up to date, and read image files. */
+  async beforeWrite(): Promise<void> {
+    for (const s of this.#core.sheets) for (const t of s.tables) if (tableWrappers.get(t)?.dirty) tableWrappers.get(t)!.sync();
+    await this.#loadImageFiles();
+  }
+  /** Read image files added by filename into the pictures that use them. */
+  async #loadImageFiles(): Promise<void> {
     const read = new Map<Uint8Array, Uint8Array>();
     for (const s of this.#core.sheets)
       for (const p of s.pictures) {

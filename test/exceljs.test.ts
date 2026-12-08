@@ -312,3 +312,110 @@ test("image corners in fractions of a cell use the column width and row height",
   assert.deepEqual(a, { type: "twoCell", from: { col: 2, row: 3, colOffset: 100000, rowOffset: 150000 }, to: { col: 3, row: 4, colOffset: 320000, rowOffset: 90000 }, editAs: "oneCell" });
   assert.equal(ws.getImages()[0].range.tl.col, 1.5);
 });
+
+test("addTable writes cells; column styles go on them; stdDev and var use Excel's SUBTOTAL numbers", async () => {
+  const ws = new Workbook().addWorksheet("T");
+  const t = ws.addTable({
+    name: "Stats",
+    ref: "$B$2",
+    totalsRow: true,
+    columns: [{ name: "Name" }, { name: "A", totalsRowFunction: "stdDev", style: { font: { bold: true } } }, { name: "B", totalsRowFunction: "var" }],
+    rows: [["x", 1, 2], ["y", 3, 5]],
+  });
+  assert.equal(ws.getTable("Stats"), t);
+  assert.deepEqual(ws.getTables(), [t]);
+  assert.equal(t.sheetcraft.ref, "B2:D5");
+  assert.deepEqual(ws.getRow(2).values, [, , "Name", "A", "B"]);
+  assert.equal(ws.getCell("B5").value, "Total");
+  assert.deepEqual(ws.getCell("C5").value, { formula: "SUBTOTAL(107,Stats[A])" });
+  assert.equal(ws.getCell("D5").formula, "SUBTOTAL(110,Stats[B])");
+  for (const a of ["C2", "C3", "C4", "C5"]) assert.equal(ws.getCell(a).font?.bold, true, a);
+  assert.equal(ws.getCell("B3").font?.bold, undefined);
+  // no column shows a button: no filter
+  const core = await read(await ws.workbook.xlsx.writeBuffer());
+  const ct = core.sheets[0].tables[0];
+  assert.equal(ct.autoFilter, false);
+  assert.deepEqual(t.sheetcraft.columns.map((c) => c.hiddenButton), [undefined, undefined, undefined]);
+  assert.deepEqual(ct.style, { name: "TableStyleMedium2", showFirstColumn: false, showLastColumn: false, showRowStripes: false, showColumnStripes: false });
+  assert.throws(() => ws.addTable({ name: "stats", ref: "H1", columns: [{ name: "a" }], rows: [[1]] }), /duplicate table name/);
+  assert.throws(() => ws.addTable({ name: "X", ref: "H1", columns: [{ name: "" }], rows: [[1]] }), /Column 0 must have a name/);
+  assert.throws(() => ws.addTable({ name: "X", ref: "H1", columns: [{ name: "a" }, { name: "b", totalsRowFunction: "median" as never }], rows: [] }), /Invalid Totals Row Function: median/);
+});
+
+test("tables read from a file: kept as they are, and can grow, move and lose rows", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("T");
+  ws.addTable({ name: "Items", ref: "A1", columns: [{ name: "k", filterButton: true }, { name: "v" }], rows: [[1, "a"], [2, "b"]] });
+  // a calculated column set through the sheetcraft API: not in the exceljs model, kept anyway
+  ws.getTable("Items")!.sheetcraft.columns[1].formula = "Items[[#This Row],[k]]&\"!\"";
+  const back = new Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  const bs = back.getWorksheet("T")!;
+  const t = bs.getTable("Items")!;
+  assert.equal(t.ref, "A1");
+  assert.deepEqual(t.model.rows, [[1, "a"], [2, "b"]]);
+  assert.deepEqual(t.model.columns.map((c) => c.filterButton), [true, false]);
+  assert.equal(t.dirty, false);
+  // untouched, written back as read
+  const same = await read(await back.xlsx.writeBuffer());
+  assert.equal(same.sheets[0].tables[0].columns[1].formula, "Items[[#This Row],[k]]&\"!\"");
+  // edits to the cells are what commit stores, not the rows as read
+  bs.getCell("B2").value = "edited";
+  t.addRow([3, "c"]);
+  t.commit();
+  assert.equal(t.sheetcraft.ref, "A1:B4");
+  assert.deepEqual(bs.getCell("B2").value, "edited");
+  assert.deepEqual(bs.getRow(4).values, [, 3, "c"]);
+  // move: the old footprint is cleared
+  t.ref = "D10";
+  t.removeRows(0, 2);
+  t.commit();
+  assert.equal(t.sheetcraft.ref, "D10:E11");
+  assert.equal(bs.getCell("A1").value, null);
+  assert.deepEqual(bs.getRow(11).values, [, , , , 3, "c"]);
+  // a button turned off: no filter left
+  t.getColumn(0).filterButton = false;
+  const moved = await read(await back.xlsx.writeBuffer());
+  const mt = moved.sheets[0].tables[0];
+  assert.equal(mt.ref, "D10:E11");
+  assert.equal(mt.autoFilter, false);
+  assert.equal(mt.columns[1].formula, "Items[[#This Row],[k]]&\"!\"");
+  // removing a table leaves its cells
+  bs.removeTable("Items");
+  assert.deepEqual(bs.getTables(), []);
+  assert.equal(bs.getCell("D11").value, 3);
+});
+
+test("columns added and removed; a table made with the sheetcraft API shows up", () => {
+  const ws = new Workbook().addWorksheet("T");
+  const t = ws.addTable({ name: "W", ref: "A1", columns: [{ name: "a" }, { name: "b" }, { name: "c" }], rows: [[1, 2, 3]] });
+  t.removeColumns(1);
+  t.addColumn({ name: "z" }, [9], 0);
+  t.commit();
+  assert.deepEqual(ws.getRow(1).values, [, "z", "a", "c"]);
+  assert.deepEqual(ws.getRow(2).values, [, 9, 1, 3]);
+  assert.equal(t.sheetcraft.ref, "A1:C2");
+  // shrinking in place clears what is left below and to the right
+  t.addRow([4, 5, 6]);
+  t.commit();
+  t.removeRows(0);
+  t.removeColumns(2);
+  t.commit();
+  assert.equal(t.sheetcraft.ref, "A1:B2");
+  assert.deepEqual(ws.getRow(2).values, [, 4, 5]);
+  assert.deepEqual(ws.getRow(3).values, []);
+  assert.equal(ws.getCell("C1").value, null);
+  ws.getCell("F1").value = "h";
+  ws.getCell("F2").value = 1;
+  ws.sheetcraft.addTable({ name: "Core", ref: "F1:F2" });
+  const c = ws.getTable("Core")!;
+  assert.equal(c.theme, "TableStyleMedium2");
+  assert.equal(c.showRowStripes, true);
+  assert.deepEqual(c.model.rows, [[1]]);
+  c.theme = "TableStyleDark1";
+  c.showRowStripes = false;
+  return ws.workbook.xlsx.writeBuffer().then(async (b) => {
+    const st = (await read(b)).sheets[0].tables[1].style;
+    assert.deepEqual(st, { name: "TableStyleDark1", showFirstColumn: false, showLastColumn: false, showRowStripes: false, showColumnStripes: false });
+  });
+});

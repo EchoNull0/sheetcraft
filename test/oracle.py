@@ -593,8 +593,11 @@ def tables_out(path):
                 o["autoFilter"] = False
             if t.comment is not None:
                 o["comment"] = t.comment
-            for c in t.tableColumns:
+            hidden = {f.colId for f in (t.autoFilter.filterColumn if t.autoFilter is not None else []) if f.hiddenButton}
+            for i, c in enumerate(t.tableColumns):
                 col = {"name": c.name}
+                if i in hidden:
+                    col["hiddenButton"] = True
                 if c.calculatedColumnFormula is not None:
                     col["formula"] = c.calculatedColumnFormula.attr_text
                 if c.totalsRowFunction is not None:
@@ -623,7 +626,7 @@ def tables_out(path):
 
 def make_tables(out):
     from openpyxl.worksheet.table import Table, TableColumn, TableFormula, TableStyleInfo
-    from openpyxl.worksheet.filters import AutoFilter
+    from openpyxl.worksheet.filters import AutoFilter, FilterColumn
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -641,7 +644,7 @@ def make_tables(out):
         TableColumn(id=4, name="Amount", calculatedColumnFormula=TableFormula(attr_text="Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]"),
                     totalsRowFunction="custom", totalsRowFormula=TableFormula(attr_text="SUM(Orders[Amount])")),
     ]
-    t.autoFilter = AutoFilter(ref="A1:D4")
+    t.autoFilter = AutoFilter(ref="A1:D4", filterColumn=[FilterColumn(colId=2, hiddenButton=True)])
     t.tableStyleInfo = TableStyleInfo(name="TableStyleLight9", showFirstColumn=True, showLastColumn=False, showRowStripes=False, showColumnStripes=True)
     ws.add_table(t)
 

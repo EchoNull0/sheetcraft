@@ -33,6 +33,8 @@ export interface TableColumn {
   totalsRowFormula?: string;
   /** Text in the totals row instead of a function, such as "Total". */
   totalsRowLabel?: string;
+  /** true hides this column's filter button (the others stay). */
+  hiddenButton?: boolean;
 }
 
 export interface TableStyle {
@@ -223,6 +225,9 @@ export function readTable(xml: string, wb: Workbook, pkg: Pkg, path: string, rel
   if (Number(root.attrs.totalsRowCount ?? 0) > 0) t.totalsRow = true;
   if (root.attrs.comment !== undefined) t.comment = root.attrs.comment;
   if (t.headerRow !== false && !kid(root, "autoFilter")) t.autoFilter = false;
+  const hidden = new Set<number>();
+  const af = kid(root, "autoFilter");
+  for (const fc of af ? kids(af, "filterColumn") : []) if (bool(fc.attrs.hiddenButton)) hidden.add(Number(fc.attrs.colId));
   const cols = kid(root, "tableColumns");
   for (const c of cols ? kids(cols, "tableColumn") : []) {
     const col: TableColumn = { name: unescapeOoxml(c.attrs.name ?? "") };
@@ -233,6 +238,7 @@ export function readTable(xml: string, wb: Workbook, pkg: Pkg, path: string, rel
     const tf = kid(c, "totalsRowFormula");
     if (tf) col.totalsRowFormula = text(tf);
     if (c.attrs.totalsRowLabel !== undefined) col.totalsRowLabel = c.attrs.totalsRowLabel;
+    if (hidden.has(t.columns.length)) col.hiddenButton = true;
     const extra = { ...c, attrs: attrsWithout(c, COLUMN_MODELLED), children: kids(c).filter((e) => e.name !== "calculatedColumnFormula" && e.name !== "totalsRowFormula") };
     if (Object.keys(extra.attrs).length || extra.children.length) columnExtras.set(col, extra);
     t.columns.push(col);
@@ -294,7 +300,8 @@ export function tableXml(ws: Worksheet, t: Table, id: number, names: string[], w
   let a = ` id="${id}" name="${escapeAttr(t.name)}" displayName="${escapeAttr(t.name)}"`;
   if (t.comment !== undefined) a += ` comment="${escapeAttr(t.comment)}"`;
   a += ` ref="${encodeRange(r)}"`;
-  if (!header) a += ` headerRowCount="0"`;
+  // "1" is the default, but exceljs takes a table without it for one without a header row.
+  a += ` headerRowCount="${header ? 1 : 0}"`;
   if (totals) a += ` totalsRowCount="1"`;
   if (src) {
     for (const k in src.root.attrs) {
@@ -309,7 +316,23 @@ export function tableXml(ws: Worksheet, t: Table, id: number, names: string[], w
     const af = encodeRange({ ...r, bottom: r.bottom - (totals ? 1 : 0) });
     // Filter settings refer to columns by position: kept only while the range is the one read.
     const old = kept && kid(kept.root, "autoFilter");
-    const inner = old ? kids(old).map((e) => serialize(e, ns)).join("") : "";
+    // Filter columns in column order, with hiddenButton from the model; then the rest (sortState).
+    // When a button is hidden, every column gets one, saying hidden or not: exceljs reads them
+    // by position, not by colId.
+    const byCol = new Map<number, XmlElement>();
+    for (const fc of old ? kids(old, "filterColumn") : []) byCol.set(Number(fc.attrs.colId), fc);
+    const anyHidden = t.columns.some((c) => c.hiddenButton);
+    let inner = "";
+    for (let i = 0; i < t.columns.length; i++) {
+      const fc = byCol.get(i);
+      const attrs: Record<string, string> = { ...fc?.attrs, colId: String(i) };
+      delete attrs.hiddenButton;
+      if (anyHidden) attrs.hiddenButton = t.columns[i].hiddenButton ? "1" : "0";
+      const children = fc ? kids(fc) : [];
+      if (Object.keys(attrs).length === 1 && !children.length) continue;
+      inner += serialize({ name: "filterColumn", qname: fc?.qname ?? "filterColumn", attrs, children }, ns);
+    }
+    if (old) inner += kids(old).filter((e) => e.name !== "filterColumn").map((e) => serialize(e, ns)).join("");
     body += inner ? `<autoFilter ref="${af}">${inner}</autoFilter>` : `<autoFilter ref="${af}"/>`;
   }
   const sort = kept && kid(kept.root, "sortState");

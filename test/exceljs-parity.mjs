@@ -112,10 +112,32 @@ function build(lib) {
   ex.addImage(png, { tl: { col: 3.5, row: 15.25 }, ext: { width: 20, height: 10 } });
   ex.addImage(gif, { tl: { col: 0, row: 20 }, br: { col: 2.25, row: 22 }, editAs: "absolute" });
   ws.getCell("B2").addName("ids");
+  // tables
+  const tb = wb.addWorksheet("Tables");
+  tb.addTable({
+    name: "Orders",
+    ref: "B2",
+    totalsRow: true,
+    style: { theme: "TableStyleLight9", showRowStripes: true },
+    columns: [
+      { name: "Item", totalsRowLabel: "Sum:", filterButton: true },
+      { name: "Qty", totalsRowFunction: "sum", filterButton: true },
+      { name: "Price", totalsRowFunction: "max", totalsRowResult: 3 },
+      { name: "Note", totalsRowFunction: "custom", totalsRowFormula: "COUNTA(Orders[Note])", totalsRowResult: 2 },
+    ],
+    rows: [["pen", 1, 1.5, "a"], ["ink", 2, 3, null], ["pad", 3, 2.25, "c"]],
+  });
+  const plain = tb.addTable({ name: "Plain", ref: "H2", columns: [{ name: "k" }, { name: "v" }], rows: [[1, "one"], [2, "two"]] });
+  plain.addRow([3, "three"]);
+  plain.removeRows(0);
+  plain.getColumn(1).name = "value";
+  plain.commit();
+  const all = tb.addTable({ name: "AllButtons", ref: "K2", style: { theme: null }, columns: [{ name: "x", filterButton: true }, { name: "y", filterButton: true }], rows: [[1, 2]] });
+  all.showFirstColumn = true;
   return wb;
 }
 
-const CELLS = ["A11", "A12", "A13", "A14", "B12", "B13", "B14", "C12", "D12", "E13", "C6", "A1", "B1", "C1", "A2", "B2", "C2", "D2", "D3", "D4", "E2", "E3", "E4", "E5", "E6", "E7", "F2", "A3", "B3", "B4", "B5", "C5", "C6", "C7", "G1", "H2", "G4", "H5", "A5", "B6", "A8", "A9", "A10", "Z99"];
+const CELLS = ["B2", "C3", "E5", "B6", "C6", "D6", "E6", "H2", "I2", "H3", "I4", "H5", "K2", "A11", "A12", "A13", "A14", "B12", "B13", "B14", "C12", "D12", "E13", "C6", "A1", "B1", "C1", "A2", "B2", "C2", "D2", "D3", "D4", "E2", "E3", "E4", "E5", "E6", "E7", "F2", "A3", "B3", "B4", "B5", "C5", "C6", "C7", "G1", "H2", "G4", "H5", "A5", "B6", "A8", "A9", "A10", "Z99"];
 /** JSON with sorted keys and dates as ISO text, so values compare whatever their key order. */
 const json = (v) =>
   JSON.stringify(v, function (k, x) {
@@ -210,6 +232,16 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
     ws.getColumn(2).eachCell((c, n) => colB.push([n, json(c.value)]));
     p.colB = colB;
     p.colBValues = json(ws.getColumn(2).values);
+    // exceljs's theme getter reads a property it never sets, so it is left out
+    p.tables = Object.fromEntries(
+      ws.getTables().map((t) => {
+        const m = t.model;
+        const columns = Object.fromEntries(
+          m.columns.map((c) => [c.name, { filterButton: !!c.filterButton, label: c.totalsRowLabel, fn: c.totalsRowFunction === "none" ? undefined : c.totalsRowFunction, formula: c.totalsRowFormula }]),
+        );
+        return [t.name, { flags: [t.headerRow, t.totalsRow, t.showFirstColumn, t.showRowStripes], tableRef: m.tableRef, autoFilterRef: m.autoFilterRef, style: m.style, columns }];
+      }),
+    );
   });
   return out;
 }
@@ -250,9 +282,13 @@ async function load(lib, file) {
 }
 const opts = { styleFix: readTidy, valueFix: readValue };
 const tt = probe(await load(theirs, fileTheirs), opts);
-compare("exceljs reads both files the same", tt, probe(await load(theirs, fileOurs), opts));
+// Tables with no filter buttons have no filter in sheetcraft's file (exceljs writes one with every
+// button hidden); exceljs takes a button as hidden unless the file says it is not, and does not
+// read a custom totals formula back.
+const NO_FILTER = ".Tables.tables.Plain.autoFilterRef";
+compare("exceljs reads both files the same", tt, probe(await load(theirs, fileOurs), opts), [...EXTRA_ROWS, NO_FILTER, ".Tables.tables.AllButtons.columns.x.filterButton", ".Tables.tables.AllButtons.columns.y.filterButton"]);
 compare("both read exceljs's file the same", tt, probe(await load(ours, fileTheirs), opts));
-compare("both read their own file the same", tt, probe(await load(ours, fileOurs), opts));
+compare("both read their own file the same", tt, probe(await load(ours, fileOurs), opts), [...EXTRA_ROWS, NO_FILTER, ".Tables.tables.Orders.columns.Note.formula"]);
 
 if (PY) {
   const dump = (f) => {
@@ -281,6 +317,21 @@ if (PY) {
     return d;
   };
   compare("openpyxl reads both files the same", dump(fileTheirs), dump(fileOurs));
+  const tables = (f) => {
+    const r = spawnSync(PY, ["-I", ORACLE, "tables", f], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    const d = JSON.parse(r.stdout);
+    return Object.fromEntries(Object.entries(d).map(([sheet, ts]) => [sheet, Object.fromEntries(ts.map((t) => [t.name, t]))]));
+  };
+  // exceljs writes no <totalsRowFormula> for a custom totals function (the cell has the formula)
+  const ordersColumns = (d) => d.Tables.Orders.columns.map(({ totalsRowFormula, ...c }) => c);
+  const [tt2, to2] = [tables(fileTheirs), tables(fileOurs)];
+  compare("openpyxl reads the tables of both files the same", tt2, to2, [".Tables.Orders.columns", ".Tables.Plain"]);
+  compare("…apart from custom totals formulas, which exceljs does not write", ordersColumns(tt2), ordersColumns(to2));
+  compare("sheetcraft writes the custom totals formula", to2.Tables.Orders.columns[3].totalsRowFormula, "COUNTA(Orders[Note])");
+  const plainTable = ({ filterRef, autoFilter, ...t }) => ({ ...t, columns: t.columns.map(({ hiddenButton, ...c }) => c) });
+  compare("…and a table with no buttons has no filter at all", [to2.Tables.Plain.filterRef, to2.Tables.Plain.autoFilter], [undefined, false]);
+  compare("…otherwise the same", plainTable(tt2.Tables.Plain), plainTable(to2.Tables.Plain));
   const pics = (f) => {
     const r = spawnSync(PY, ["-I", ORACLE, "pics", f], { encoding: "utf8" });
     if (r.status !== 0) throw new Error(r.stderr);
