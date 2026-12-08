@@ -143,7 +143,8 @@ def layout_out(ws):
         link = h.target if h.target else "#" + h.location
         if h.target and h.location:
             link += "#" + h.location
-        links[row.coordinate] = drop_none({"link": link, "tooltip": h.tooltip})
+        links[row.coordinate] = drop_none({"link": link, "tooltip": h.tooltip,
+                                           "range": h.ref if ":" in (h.ref or "") else None})
     # openpyxl turns an empty <author/> into the string "None"
     notes = {c.coordinate: drop_none({"text": c.comment.text, "author": c.comment.author if c.comment.author not in ("", "None") else None})
              for c in ws._cells.values() if c.comment is not None}
@@ -200,9 +201,9 @@ def layout_in(ws, sh):
     for ref, info in sh.get("links", {}).items():
         link = info["link"]
         if link.startswith("#"):
-            h = Hyperlink(ref=ref, location=link[1:], tooltip=info.get("tooltip"))
+            h = Hyperlink(ref=info.get("range", ref), location=link[1:], tooltip=info.get("tooltip"))
         else:
-            h = Hyperlink(ref=ref, target=link, tooltip=info.get("tooltip"))
+            h = Hyperlink(ref=info.get("range", ref), target=link, tooltip=info.get("tooltip"))
         ws[ref].hyperlink = h
     for ref, n in sh.get("notes", {}).items():
         ws[ref].comment = Comment(n["text"], n.get("author", ""))

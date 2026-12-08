@@ -27,6 +27,11 @@ export class Cell {
   hyperlink?: string;
   /** Text shown when hovering over the link. */
   hyperlinkTooltip?: string;
+  /**
+   * When the link covers more than this cell, the whole range ("A1:C1"); this cell is its top-left.
+   * Clicking any cell in the range follows the link.
+   */
+  hyperlinkRange?: string;
   /** A note (Excel's classic cell comment), shown when hovering over the cell. */
   note?: Note;
   constructor(

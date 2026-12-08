@@ -234,7 +234,13 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   }
   for (const c of ws.cells()) {
     if (c.hyperlink === undefined) continue;
-    let a = ` ref="${c.address}"`;
+    let ref = c.address;
+    if (c.hyperlinkRange !== undefined) {
+      const r = decodeRange(c.hyperlinkRange);
+      if (r.top !== c.row || r.left !== c.col) throw new Error(`${ws.name}!${c.address}: hyperlinkRange ${c.hyperlinkRange} must start at this cell`);
+      ref = encodeRange(r);
+    }
+    let a = ` ref="${ref}"`;
     if (c.hyperlink.startsWith("#")) a += ` location="${escapeAttr(c.hyperlink.slice(1))}"`;
     else {
       links.push(c.hyperlink);

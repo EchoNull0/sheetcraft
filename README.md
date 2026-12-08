@@ -73,7 +73,7 @@ Cell values: text, numbers, booleans, dates, error values, formulas (text and ca
 
 Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
 
-Layout: merged cells, column widths and hidden columns, row heights and hidden rows, frozen panes, hyperlinks (web, mail and inside the workbook), defined names (workbook and sheet scope).
+Layout: merged cells, column widths and hidden columns, row heights and hidden rows, frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
 
 Notes (Excel's classic cell comments): text and author. Rich text inside a note is read as plain text.
 

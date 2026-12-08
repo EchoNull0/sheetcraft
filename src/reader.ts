@@ -154,6 +154,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         const r = decodeRange(h.attrs.ref);
         const cell = ws.cell(r.top, r.left);
         cell.hyperlink = link;
+        if (r.bottom > r.top || r.right > r.left) cell.hyperlinkRange = encodeRange(r);
         if (h.attrs.tooltip !== undefined) cell.hyperlinkTooltip = h.attrs.tooltip;
       }
     }

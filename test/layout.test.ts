@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Workbook, read, write, decodeAddress, encodeAddress, listFormula, type DataValidation, type Note, type DefinedName } from "../src/index.js";
+import { Workbook, read, write, decodeAddress, decodeRange, encodeAddress, listFormula, type DataValidation, type Note, type DefinedName } from "../src/index.js";
 import { readZip } from "../src/zip.js";
 
 const PY = process.env.SHEETCRAFT_PYTHON;
@@ -27,7 +27,7 @@ interface SheetSpec {
   columns: Record<string, { width?: number; hidden?: boolean }>;
   rows: Record<string, { height?: number; hidden?: boolean }>;
   freeze: string | null; // openpyxl's form: top-left unfrozen cell
-  links: Record<string, { link: string; tooltip?: string }>;
+  links: Record<string, { link: string; tooltip?: string; range?: string }>;
   validations: DataValidation[];
   notes: Record<string, Note>;
 }
@@ -54,6 +54,7 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
         A8: { link: "mailto:someone@example.com" },
         A9: { link: "#'Other sheet'!B2" },
         A10: { link: "https://example.com/page#sec" },
+        A11: { link: "#'Other sheet'!A1", range: "A11:C12" },
       },
       validations: [
         {
@@ -113,6 +114,20 @@ const freezeToObj = (tl: string | null) => {
 /** openpyxl keeps a validation's ranges in a set, so their order is not stable. */
 const sortRefs = (vs: DataValidation[]) => vs.map((v) => ({ ...v, ref: v.ref.split(" ").sort().join(" ") }));
 
+/**
+ * openpyxl has no range hyperlinks: it writes them for one cell and reads them back scattered over
+ * cells. Compare everything else with it; our own round trip and LibreOffice cover ranges.
+ */
+function dropRangeLinks(links: Record<string, any>, spec: SheetSpec["links"]) {
+  const ranges = Object.values(spec).flatMap((l) => (l.range ? [decodeRange(l.range)] : []));
+  return Object.fromEntries(
+    Object.entries(links).filter(([ref]) => {
+      const { row, col } = decodeAddress(ref);
+      return !ranges.some((r) => row >= r.top && row <= r.bottom && col >= r.left && col <= r.right);
+    }),
+  );
+}
+
 function build(): Workbook {
   const wb = new Workbook();
   for (const sh of SPEC.sheets) {
@@ -126,6 +141,7 @@ function build(): Workbook {
       const cell = ws.cell(ref);
       cell.hyperlink = l.link;
       if (l.tooltip) cell.hyperlinkTooltip = l.tooltip;
+      if (l.range) cell.hyperlinkRange = l.range;
     }
     ws.validations.push(...sh.validations.map((v) => ({ ...v })));
     for (const [ref, n] of Object.entries(sh.notes)) ws.cell(ref).note = { ...n };
@@ -134,7 +150,7 @@ function build(): Workbook {
   return wb;
 }
 
-function checkWorkbook(wb: Workbook) {
+function checkWorkbook(wb: Workbook, fromOpenpyxl = false) {
   for (const sh of SPEC.sheets) {
     const ws = wb.sheet(sh.name)!;
     const where = sh.name;
@@ -145,8 +161,11 @@ function checkWorkbook(wb: Workbook) {
     assert.deepEqual(Object.fromEntries([...ws.rows].map(([n, r]) => [String(n), r])), sh.rows, `${where} rows`);
     assert.deepEqual(ws.freeze, freezeToObj(sh.freeze), `${where} freeze`);
     const links: Record<string, unknown> = {};
-    for (const c of ws.cells()) if (c.hyperlink) links[c.address] = c.hyperlinkTooltip ? { link: c.hyperlink, tooltip: c.hyperlinkTooltip } : { link: c.hyperlink };
-    assert.deepEqual(links, sh.links, `${where} links`);
+    for (const c of ws.cells())
+      if (c.hyperlink)
+        links[c.address] = { link: c.hyperlink, ...(c.hyperlinkTooltip && { tooltip: c.hyperlinkTooltip }), ...(c.hyperlinkRange && { range: c.hyperlinkRange }) };
+    if (fromOpenpyxl) assert.deepEqual(dropRangeLinks(links, sh.links), dropRangeLinks(sh.links, sh.links), `${where} links`);
+    else assert.deepEqual(links, sh.links, `${where} links`);
     assert.deepEqual(sortRefs(ws.validations), sortRefs(sh.validations), `${where} validations`);
     const notes: Record<string, Note> = {};
     for (const c of ws.cells()) if (c.note) notes[c.address] = c.note;
@@ -201,6 +220,16 @@ test("merge, names and sheet removal rules", async () => {
   ok.names.push({ name: "x", ref: "1" }, { name: "x", ref: "2", sheet: "S" });
   await write(ok); // same name in different scopes is fine
 
+  const hr = new Workbook();
+  const hc = hr.addSheet().cell("B2");
+  hc.hyperlink = "https://example.com";
+  for (const bad of ["A1:C3", "A2:C2", "B1:B3"]) {
+    hc.hyperlinkRange = bad;
+    await assert.rejects(write(hr), /must start at this cell/, bad);
+  }
+  hc.hyperlinkRange = "B2";
+  assert.equal((await read(await write(hr))).sheet(0)!.getCell("B2")!.hyperlinkRange, undefined, "one-cell range is no range");
+
   const fr = new Workbook();
   fr.addSheet().freeze = { rows: -1, cols: 0 };
   await assert.rejects(write(fr), /bad freeze/);
@@ -216,7 +245,7 @@ test("openpyxl reads the layout we write", { skip }, async () => {
     assert.deepEqual(hiddenNoWidth(got.columns, sh.columns), sh.columns, `${sh.name} columns`);
     assert.deepEqual(got.rows, sh.rows, `${sh.name} rows`);
     assert.equal(got.freeze, sh.freeze, `${sh.name} freeze`);
-    assert.deepEqual(got.links, sh.links, `${sh.name} links`);
+    assert.deepEqual(dropRangeLinks(got.links, sh.links), dropRangeLinks(sh.links, sh.links), `${sh.name} links`);
     assert.deepEqual(sortRefs(got.validations), sortRefs(sh.validations), `${sh.name} validations`);
     assert.deepEqual(got.notes, sh.notes, `${sh.name} notes`);
   }
@@ -229,7 +258,7 @@ test("we read the layout openpyxl writes", { skip }, async () => {
   const file = join(dir, "theirs.xlsx");
   writeFileSync(specFile, JSON.stringify(SPEC));
   py("make", specFile, file);
-  checkWorkbook(await read(readFileSync(file)));
+  checkWorkbook(await read(readFileSync(file)), true);
 });
 
 test("data validation checks and helpers", async () => {
