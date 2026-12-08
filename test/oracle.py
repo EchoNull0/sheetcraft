@@ -6,6 +6,8 @@
   oracle.py inspect FILE      print those parts as JSON
   oracle.py runs FILE         print rich-text cells as runs
   oracle.py makeruns SPEC OUT build an xlsx with rich-text cells
+  oracle.py cf FILE           print conditional formats in sheetcraft's shape
+  oracle.py makecf OUT        build an xlsx with one conditional format of each kind
 """
 import datetime as dt
 import json
@@ -448,7 +450,132 @@ def make_runs(spec_path, out):
     wb.save(out)
 
 
+def cfvo_out(v):
+    o = {"type": v.type}
+    if v.val is not None:
+        val = v.val
+        o["value"] = str(int(val)) if isinstance(val, float) and val.is_integer() else str(val)
+    if v.gte is False:
+        o["gte"] = False
+    return o
+
+
+def dxf_out(d):
+    if d is None:
+        return None
+    st = {}
+    if d.font is not None:
+        f = d.font
+        st["font"] = {k: v for k, v in {
+            "name": f.name, "size": f.sz, "bold": f.b, "italic": f.i, "strike": f.strike,
+            "underline": f.u, "color": color_out(f.color),
+        }.items() if v not in (None, False)}
+    if d.numFmt is not None:
+        st["numFmt"] = d.numFmt.formatCode
+    if d.fill is not None:
+        fl = d.fill
+        fo = {"type": "pattern"}
+        if fl.patternType is not None:
+            fo["pattern"] = fl.patternType
+        for k, c in (("fgColor", fl.fgColor), ("bgColor", fl.bgColor)):
+            co = color_out(c)
+            if co and co != {"rgb": "00000000"}:
+                fo[k] = co
+        st["fill"] = fo
+    if d.border is not None:
+        b = {}
+        for side in ("left", "right", "top", "bottom"):
+            sd = getattr(d.border, side)
+            if sd is not None and sd.style is not None:
+                b[side] = {"style": sd.style, **({"color": color_out(sd.color)} if color_out(sd.color) else {})}
+        st["border"] = b
+    return st
+
+
+def cf_out(path):
+    wb = openpyxl.load_workbook(path)
+    out = {}
+    for ws in wb.worksheets:
+        fmts = []
+        for rng in ws.conditional_formatting:
+            rules = []
+            for r in rng.rules:
+                o = {"type": r.type, "priority": r.priority}
+                for k in ("operator", "text", "timePeriod", "rank", "stdDev"):
+                    if getattr(r, k) is not None:
+                        o[k] = getattr(r, k)
+                for k in ("stopIfTrue", "percent", "bottom", "equalAverage"):
+                    if getattr(r, k):
+                        o[k] = True
+                if r.type == "aboveAverage" and r.aboveAverage is False:
+                    o["aboveAverage"] = False
+                if r.formula:
+                    o["formulas"] = list(r.formula)
+                st = dxf_out(r.dxf)
+                if st:
+                    o["style"] = st
+                if r.colorScale is not None:
+                    o["colorScale"] = {"values": [cfvo_out(v) for v in r.colorScale.cfvo], "colors": [color_out(c) for c in r.colorScale.color]}
+                if r.dataBar is not None:
+                    db = r.dataBar
+                    bar = {"values": [cfvo_out(v) for v in db.cfvo], "color": color_out(db.color)}
+                    if db.minLength is not None:
+                        bar["minLength"] = db.minLength
+                    if db.maxLength is not None:
+                        bar["maxLength"] = db.maxLength
+                    if db.showValue is False:
+                        bar["showValue"] = False
+                    o["dataBar"] = bar
+                if r.iconSet is not None:
+                    s = r.iconSet
+                    iset = {"values": [cfvo_out(v) for v in s.cfvo]}
+                    if s.iconSet is not None:
+                        iset["iconSet"] = s.iconSet
+                    if s.showValue is False:
+                        iset["showValue"] = False
+                    if s.percent is False:
+                        iset["percent"] = False
+                    if s.reverse:
+                        iset["reverse"] = True
+                    o["iconSet"] = iset
+                rules.append(o)
+            fmts.append({"ref": str(rng.sqref), "rules": rules})
+        out[ws.title] = fmts
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def make_cf(out):
+    from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, DataBarRule, FormulaRule, IconSetRule, Rule
+    from openpyxl.styles.differential import DifferentialStyle
+    from openpyxl.styles.numbers import NumberFormat
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CF"
+    for r in range(1, 11):
+        ws.append([r, r * 2, f"item {r}", r % 3])
+    ws["E1"].number_format = "0.000"
+    red = DifferentialStyle(font=Font(bold=True, color="FF9C0006"), fill=PatternFill(bgColor="FFFFC7CE"))
+    cf = ws.conditional_formatting
+    cf.add("A1:A10", CellIsRule(operator="between", formula=["2", "4"], font=Font(italic=True), fill=PatternFill("solid", fgColor="FFFFEB9C", bgColor="FFFFEB9C")))
+    cf.add("B1:B10", FormulaRule(formula=["$B1>$A1*1.5"], stopIfTrue=True, border=Border(bottom=Side(style="thin", color="FF0000FF"))))
+    cf.add("C1:C10", Rule(type="containsText", operator="containsText", text="item 1", formula=['NOT(ISERROR(SEARCH("item 1",C1)))'], dxf=red))
+    cf.add("D1:D10", ColorScaleRule(start_type="min", start_color="FFF8696B", mid_type="percentile", mid_value=50, mid_color="FFFFEB84", end_type="max", end_color="FF63BE7B"))
+    cf.add("A1:A10", DataBarRule(start_type="num", start_value=1, end_type="max", color="FF638EC6", showValue=False, minLength=0, maxLength=100))
+    cf.add("B1:B10", IconSetRule("3Arrows", "percent", [0, 33, 67], showValue=None, reverse=True))
+    cf.add("A1:B10 D1:D3", Rule(type="top10", rank=3, percent=True, bottom=True, dxf=DifferentialStyle(numFmt=NumberFormat(numFmtId=170, formatCode='0.0" up"'), font=Font(color="FF006100"))))
+    cf.add("D1:D10", Rule(type="aboveAverage", aboveAverage=False, equalAverage=True, stdDev=1, dxf=red))
+    cf.add("C1:C10", Rule(type="duplicateValues", dxf=red))
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "cf":
+        cf_out(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "makecf":
+        make_cf(sys.argv[2])
+        sys.exit()
     if sys.argv[1] == "runs":
         runs_out(sys.argv[2])
         sys.exit()

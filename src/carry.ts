@@ -1,5 +1,5 @@
-// Lossless round trip: parts of a file we do not model (charts, pictures, tables, conditional
-// formatting, page setup, pivot tables, the theme, …) are kept as read and written back.
+// Lossless round trip: parts of a file we do not model (charts, pictures, tables, Excel 2010
+// conditional formatting extensions, page setup, pivot tables, the theme, …) are kept as read and written back.
 //
 // Reading records, per workbook and per sheet, the XML elements we do not understand and the
 // relationships they point at. Writing puts those elements back in schema order, gives their
@@ -182,7 +182,7 @@ export const SHEET_ORDER = [
   "legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts",
   "extLst",
 ];
-const SHEET_MODELLED = new Set(["dimension", "sheetViews", "cols", "sheetData", "mergeCells", "dataValidations", "hyperlinks"]);
+const SHEET_MODELLED = new Set(["dimension", "sheetViews", "cols", "sheetData", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks"]);
 
 // CT_Workbook child order (18.2.27).
 export const BOOK_ORDER = [
@@ -192,7 +192,7 @@ export const BOOK_ORDER = [
 ];
 const BOOK_MODELLED = new Set(["workbookPr", "sheets", "definedNames"]);
 
-// CT_Stylesheet child order (18.8.39). We write the first seven; the rest are kept.
+// CT_Stylesheet child order (18.8.39). We write the first eight; the rest are kept.
 export const STYLE_ORDER = [
   "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst",
 ];
@@ -239,7 +239,7 @@ export function captureBook(wb: Workbook, pkg: Pkg, wbPath: string, doc: XmlElem
   };
   if (stylesPath && pkg.files.has(stylesPath)) {
     const st = parseXml(dec.decode(pkg.files.get(stylesPath)!));
-    src.styles = { root: st, parts: carry(st, STYLE_ORDER, new Set(STYLE_ORDER.slice(0, 7))) };
+    src.styles = { root: st, parts: carry(st, STYLE_ORDER, new Set(STYLE_ORDER.slice(0, 8))) };
   }
   bookSources.set(wb, src);
 }

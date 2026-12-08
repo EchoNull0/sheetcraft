@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Workbook, WorkbookWriter, CellError, read, write } from "../dist/src/index.js";
+import { Workbook, WorkbookWriter, CellError, cfFill, read, write } from "../dist/src/index.js";
 
 const dir = mkdtempSync(join(tmpdir(), "sheetcraft-lo-"));
 const wb = new Workbook();
@@ -40,9 +40,17 @@ ws.validations.push(
   { ref: "F2:F5", type: "list", formula1: '"Yes,No"', showErrorMessage: true, error: "Pick one" },
   { ref: "G2", type: "whole", formula1: "1", formula2: "10", showInputMessage: true, prompt: "1 to 10" },
 );
+// conditional formats (no effect on the CSV)
+ws.conditionalFormats.push(
+  { ref: "B2:C2", rules: [{ type: "cellIs", operator: "greaterThan", formulas: ["1"], style: { font: { bold: true, color: { rgb: "FF9C0006" } }, fill: cfFill("FFC7CE") } }] },
+  { ref: "A2:C2", rules: [{ type: "colorScale", colorScale: { values: [{ type: "min" }, { type: "max" }], colors: [{ rgb: "FFF8696B" }, { rgb: "FF63BE7B" }] } }] },
+  { ref: "A4:C4", rules: [{ type: "expression", formulas: ["$B$4>0"], style: { font: { italic: true } } }] },
+  { ref: "B2:B4", rules: [{ type: "dataBar", dataBar: { values: [{ type: "min" }, { type: "max" }], color: { rgb: "FF638EC6" } } }] },
+);
 // notes (no effect on the CSV)
 ws.cell("A2").note = { text: "checked by Ann", author: "Ann" };
 ws.cell("D5").note = { text: "note on an empty cell" };
+const cfRules = (sheet) => sheet.conditionalFormats.flatMap((f) => f.rules);
 const file = join(dir, "check.xlsx");
 writeFileSync(file, await write(wb));
 execFileSync("soffice", ["--headless", "--convert-to", "csv:Text - txt - csv (StarCalc):44,34,76", "--outdir", dir, file], { stdio: "inherit" });
@@ -95,6 +103,14 @@ const checks = [
     return runs.map((r) => r.text).join("") === "plain bold red" && last?.text.endsWith("bold red") && last.font?.bold === true && last.font?.color?.rgb === "FFFF0000" && !runs[0].font?.bold;
   })()],
   ["A2 note", back.getCell("A2")?.note?.text === "checked by Ann"],
+  ["cellIs rule with its style", (() => {
+    const r = cfRules(back).find((r) => r.type === "cellIs");
+    const f = r?.style?.fill;
+    return r?.operator === "greaterThan" && r.formulas?.[0] === "1" && r.style?.font?.bold === true && [f?.bgColor?.rgb, f?.fgColor?.rgb].includes("FFFFC7CE");
+  })()],
+  ["color scale", cfRules(back).some((r) => r.type === "colorScale" && r.colorScale?.colors.length === 2)],
+  ["expression rule", cfRules(back).some((r) => r.type === "expression" && r.formulas?.[0] === "$B$4>0" && r.style?.font?.italic === true)],
+  ["data bar", cfRules(back).some((r) => r.type === "dataBar")],
   ["D5 note", back.getCell("D5")?.note?.text === "note on an empty cell"],
   ["name Total", wbBack.names.some((n) => n.name === "Total" && n.ref.replace(/'/g, "") === "Data!$A$2:$C$2")],
 ];
@@ -106,7 +122,7 @@ for (const [name, pass] of checks) {
 }
 if (!ok) {
   console.error("styles:", JSON.stringify(back.cells().slice(0, 3).map((c) => [c.address, c.style])));
-  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, a5: back.getCell("A5")?.richText, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
+  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, a5: back.getCell("A5")?.richText, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), cf: back.conditionalFormats, e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
   process.exit(1);
 }
 console.log("LibreOffice read the file as expected");

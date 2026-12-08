@@ -1,10 +1,11 @@
 import { CellError, Workbook, type Cell, type CellValue, type RowInfo, type DataValidation, type DefinedName, type Note, type TextRun, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
 import { XmlParser, attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
-import { readFont, readStyleSheet, type Style } from "./styles.js";
+import { deepFreeze, readFont, readStyleSheet, type Style } from "./styles.js";
 import { decodeAddress, decodeRange, encodeRange } from "./address.js";
 import { readZip } from "./zip.js";
 import { palettes, readIndexedColors, readThemeColors, type Palette } from "./color.js";
+import { readConditionalFormats, readDxf, type CfStyle } from "./cf.js";
 import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Rel } from "./carry.js";
 
 const dec = new TextDecoder();
@@ -46,6 +47,8 @@ export interface CellContext {
   xfStyleName: (string | undefined)[];
   xfDate: boolean[];
   date1904: boolean;
+  /** Differential styles of conditional formats, by dxfId. */
+  dxfs: CfStyle[];
 }
 
 /** A sheet listed in the workbook, with where its part is (if it has one we can read). */
@@ -91,7 +94,7 @@ export function readBookInfo(files: Map<string, Uint8Array>): BookInfo {
   const wb = new Workbook();
   const pr = kid(wbXml, "workbookPr");
   wb.date1904 = pr ? ["1", "true"].includes(pr.attrs.date1904) : false;
-  const ctx: CellContext = { sst: [], xfFmt: [], xfStyle: [], xfStyleName: [], xfDate: [], date1904: wb.date1904 };
+  const ctx: CellContext = { sst: [], xfFmt: [], xfStyle: [], xfStyleName: [], xfDate: [], date1904: wb.date1904, dxfs: [] };
 
   // shared strings
   const sstPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "sharedStrings")?.target;
@@ -112,6 +115,8 @@ export function readBookInfo(files: Map<string, Uint8Array>): BookInfo {
     wb.cellStyles.push(...sheet.namedStyles);
     sheet.xfFmt.forEach((code, i) => ctx.xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
     if (sheet.defaultFont) wb.defaultFont = sheet.defaultFont;
+    const dxfs = kid(stylesXml, "dxfs");
+    if (dxfs) ctx.dxfs = kids(dxfs, "dxf").map((d) => deepFreeze(readDxf(d)));
   }
   const themePath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "theme")?.target;
   if (themePath && files.has(themePath)) palette.theme = readThemeColors(parseXml(dec.decode(files.get(themePath)!)));
@@ -236,7 +241,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     const doc = parser.end();
     const rels = relsFor(files, path);
     captureSheet(ws, pkg, doc, rels);
-    readLayout(doc, ws);
+    readLayout(doc, ws, ctx);
     for (const n of readNotes(files, commentPaths(rels, has))) ws.cell(n.row, n.col).note = n.note;
     readHyperlinks(doc, rels, ws);
   }
@@ -291,8 +296,8 @@ function outlineLevel(v: string | undefined): number | undefined {
   return Number.isInteger(n) && n >= 1 && n <= 7 ? n : undefined;
 }
 
-/** Column widths, frozen panes and merged cells. */
-export function readLayout(doc: XmlElement, ws: Worksheet) {
+/** Column widths, frozen panes, merged cells, conditional formats and data validations. */
+export function readLayout(doc: XmlElement, ws: Worksheet, ctx: CellContext) {
   const cols = kid(doc, "cols");
   for (const c of cols ? kids(cols, "col") : []) {
     const custom = bool(c.attrs.customWidth) && c.attrs.width !== undefined;
@@ -317,6 +322,7 @@ export function readLayout(doc: XmlElement, ws: Worksheet) {
   }
   const mc = kid(doc, "mergeCells");
   for (const m of mc ? kids(mc, "mergeCell") : []) if (m.attrs.ref) ws.merges.push(encodeRange(decodeRange(m.attrs.ref)));
+  ws.conditionalFormats.push(...readConditionalFormats(doc, ctx.dxfs));
   readValidations(doc, ws);
 }
 

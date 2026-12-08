@@ -1,6 +1,7 @@
 import { CellError, type Cell, type TextRun, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange } from "./address.js";
-import { escapeAttr, escapeText, kids, type XmlElement } from "./xml.js";
+import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
+import { conditionalFormatsXml, dxfXml, readDxf, type CfStyle } from "./cf.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
 import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, runPropsXml, stableKey, type Font, type NamedStyle, type Style } from "./styles.js";
@@ -58,6 +59,18 @@ export class StyleTable {
     namedStyles: readonly NamedStyle[] = [],
   ) {
     this.fonts = new Pool([fontXml(defaultFont)]);
+    // The source's differential styles keep their places: tables and table styles point at them by index.
+    const dxfs = source && kid(source.root, "dxfs");
+    if (dxfs) {
+      const ns = nsOf(source!.root);
+      for (const el of kids(dxfs, "dxf")) {
+        // Number format ids are ours now; the code is what counts.
+        const fixed = { ...el, children: el.children.map((c) => (typeof c !== "string" && c.name === "numFmt" && c.attrs.formatCode !== undefined ? { ...c, attrs: { ...c.attrs, numFmtId: String(this.numFmtId(c.attrs.formatCode)) } } : c)) };
+        const key = dxfXml(readDxf(el), (code) => this.numFmtId(code));
+        if (!this.dxfIndex.has(key)) this.dxfIndex.set(key, this.dxfs.length);
+        this.dxfs.push(serialize(fixed, ns));
+      }
+    }
     for (const ns of namedStyles) {
       const lower = typeof ns.name === "string" ? ns.name.toLowerCase() : "";
       if (!lower || ns.name.length > 255) throw new Error(`bad cell style name: "${ns.name}"`);
@@ -75,8 +88,23 @@ export class StyleTable {
   }
   readonly fills = new Pool([fillXml({ type: "pattern", pattern: "none" }), fillXml({ type: "pattern", pattern: "gray125" })]);
   readonly borders = new Pool([borderXml({})]);
+  /** Differential styles of conditional formats (and of the source's tables). */
+  private readonly dxfs: string[] = [];
+  private readonly dxfIndex = new Map<string, number>();
   /** cellXfs; xf 0 is the default (General, no style). */
   readonly xfs = new Pool([`<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`]);
+
+  /** Index of a conditional format's style in dxfs; an equal one from the source is reused. */
+  dxfFor(style: CfStyle): number {
+    const xml = dxfXml(style, (code) => this.numFmtId(code));
+    let i = this.dxfIndex.get(xml);
+    if (i === undefined) {
+      i = this.dxfs.length;
+      this.dxfs.push(xml);
+      this.dxfIndex.set(xml, i);
+    }
+    return i;
+  }
 
   private numFmtId(code: string | undefined): number {
     if (code === undefined || code === "General") return 0;
@@ -135,6 +163,7 @@ export class StyleTable {
       cellStyleXfs: `<cellStyleXfs count="${this.styleXfs.length}">${this.styleXfs.join("")}</cellStyleXfs>`,
       cellXfs: list("cellXfs", this.xfs),
       cellStyles: `<cellStyles count="${this.styleEntries.length}">${this.styleEntries.join("")}</cellStyles>`,
+      dxfs: this.dxfs.length ? `<dxfs count="${this.dxfs.length}">${this.dxfs.join("")}</dxfs>` : "",
     };
     const src = this.source;
     const kept = src ? carriedXml(src.parts, nsOf(src.root)) : new Map<number, string>();
@@ -381,7 +410,7 @@ export const SHEET_DATA = "\u0000";
  */
 export function sheetFrame(
   ws: Worksheet,
-  o: { src?: SheetSource; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number },
+  o: { src?: SheetSource; styles: StyleTable; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number },
 ): { xml: string; kept?: RelMap } {
   const { src } = o;
   const gen: Record<string, string> = {
@@ -393,6 +422,7 @@ export function sheetFrame(
     cols: colsXml(ws),
     sheetData: `<sheetData>${SHEET_DATA}</sheetData>`,
     mergeCells: ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "",
+    conditionalFormatting: conditionalFormatsXml(ws.name, ws.conditionalFormats, (s) => o.styles.dxfFor(s), (el) => serialize(el, src?.ns ?? new Map())),
     dataValidations: ws.validations.length
       ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
       : "",
@@ -422,7 +452,7 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   const links: string[] = [];
   const hyperlinks = all.map((c) => hyperlinkXml(ws, c, links)).join("");
   const notes = all.filter((c) => c.note !== undefined);
-  const { xml, kept } = sheetFrame(ws, { src: sheetSources.get(ws), dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0 });
+  const { xml, kept } = sheetFrame(ws, { src: sheetSources.get(ws), styles, dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0 });
   // A function replacement, so "$" in the rows is not read as a pattern.
   return { xml: xml.replace(SHEET_DATA, () => rowsXml(ws, all, ws.rows, sst, styles, date1904)), links, notes, kept };
 }

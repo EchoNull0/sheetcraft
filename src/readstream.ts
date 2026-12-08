@@ -165,9 +165,10 @@ export class WorkbookReader {
     ws.columns.clear();
     ws.merges.length = 0;
     ws.validations.length = 0;
+    ws.conditionalFormats.length = 0;
     ws.freeze = undefined;
     for (const c of ws.cells()) ws.deleteCell(c.address);
-    readLayout(doc, ws);
+    readLayout(doc, ws, ctx);
     readHyperlinks(doc, rels, ws);
   }
 }

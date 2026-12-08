@@ -1,6 +1,7 @@
 import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
 import { deepFreeze, type Color, type Font, type NamedStyle, type Style } from "./styles.js";
 import { palettes, resolveColor } from "./color.js";
+import type { ConditionalFormat } from "./cf.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -199,6 +200,8 @@ export class Worksheet {
   freeze?: Freeze;
   /** Data validation rules, checked when the file is written. */
   readonly validations: DataValidation[] = [];
+  /** Conditional formatting: rules over ranges, checked when the file is written. */
+  readonly conditionalFormats: ConditionalFormat[] = [];
   /** Hidden from the tab bar; "veryHidden" can only be shown again by a macro. Undefined means visible. */
   state?: "hidden" | "veryHidden";
 

@@ -85,6 +85,27 @@ ws.validations.push(
 
 Formulas are written without "=". Writing checks the rule and throws on a bad range, a missing formula, or text longer than Excel accepts.
 
+### Conditional formatting
+
+```ts
+import { cfFill } from "sheetcraft";
+
+const bad = { font: { color: { rgb: "9C0006" } }, fill: cfFill("FFC7CE") };    // Excel's "Light red fill"
+ws.conditionalFormats.push(
+  { ref: "B2:B100", rules: [{ type: "cellIs", operator: "greaterThan", formulas: ["1000"], style: bad }] },
+  { ref: "A2:D100", rules: [{ type: "expression", formulas: ["$D2<TODAY()"], style: { font: { italic: true } } }] },
+  { ref: "C2:C100", rules: [{ type: "containsText", text: "error", style: bad }] },
+  { ref: "E2:E100", rules: [{ type: "colorScale", colorScale: {
+      values: [{ type: "min" }, { type: "percentile", value: "50" }, { type: "max" }],
+      colors: [{ rgb: "FFF8696B" }, { rgb: "FFFFEB84" }, { rgb: "FF63BE7B" }] } }] },
+  { ref: "F2:F100", rules: [{ type: "dataBar", dataBar: { values: [{ type: "min" }, { type: "max" }], color: { rgb: "FF638EC6" } } }] },
+  { ref: "G2:G100", rules: [{ type: "iconSet", iconSet: { iconSet: "3Arrows",
+      values: [{ type: "percent", value: "0" }, { type: "percent", value: "33" }, { type: "percent", value: "67" }] } }] },
+);
+```
+
+Rule types: `cellIs`, `expression`, `containsText` / `notContainsText` / `beginsWith` / `endsWith`, blanks and errors, `top10`, `aboveAverage`, `duplicateValues` / `uniqueValues`, `timePeriod`, `colorScale`, `dataBar` and `iconSet`. A rule's `style` sets only what changes (font, fill, border, number format); Excel paints a conditional solid fill with `bgColor`, which `cfFill()` sets. Expressions are relative to the top-left cell of the range. Rules are numbered in the order listed unless they have a `priority`. For text, blank and error rules the formula Excel needs is filled in.
+
 ### Large files
 
 `WorkbookWriter` writes rows out as you add them, so a sheet of a million rows needs little memory. The file comes out as a stream while it is being made:
@@ -108,7 +129,7 @@ await w.close();
 await saved;
 ```
 
-Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`.
+Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, conditional formats, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`.
 
 Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files past 4 GiB use ZIP64; if a single sheet can pass 4 GiB of XML (tens of millions of cells), pass `zip64: "always"`, since a streamed part has to say it is ZIP64 before its data. Any error stops the writer, and whoever reads `readable` gets it too.
 
@@ -127,7 +148,7 @@ for await (const row of book.rows("Data")) {
 }
 ```
 
-`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, data validation and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
+`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, conditional formats, data validation and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
 
 ## Supported so far
 
@@ -141,13 +162,15 @@ Notes (Excel's classic cell comments): text and author. Rich text inside a note 
 
 Data validation: lists, whole and decimal numbers, dates, times, text length, custom formulas, input and error messages. Reads the Excel 2010 form used for lists on another sheet.
 
-Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, conditional formatting, autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+Conditional formatting: every rule type of the file format, with its style, color scales, data bars and icon sets.
+
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
 Large files: streaming writer (`WorkbookWriter`) and reader (`WorkbookReader`), ZIP64 reading and writing.
 
-Planned: tables, inserting pictures, conditional formatting, and an exceljs-compatible layer.
+Planned: tables, inserting pictures, and an exceljs-compatible layer.
 
 ## Development
 

@@ -241,7 +241,7 @@ export class SheetWriter {
     try {
       const notes = this.#notes;
       const links = this.#links;
-      const { xml } = sheetFrame(ws, { hyperlinks: this.#hyperlinks.join(""), links: links.length, notes: notes.length > 0, rowDepth: this.#rowDepth });
+      const { xml } = sheetFrame(ws, { styles: ctx.styles, hyperlinks: this.#hyperlinks.join(""), links: links.length, notes: notes.length > 0, rowDepth: this.#rowDepth });
       const at = xml.indexOf(SHEET_DATA);
       if (xml.slice(0, at) !== this.#head)
         throw new Error(`${ws.name}: column settings, frozen panes and column groups must be set before the first row is written`);
@@ -275,7 +275,7 @@ export class SheetWriter {
       if (!this.#entry) {
         // The part before the rows is written now, so what it holds is fixed from here on.
         for (const r of ws.rows.values()) this.#rowDepth = Math.max(this.#rowDepth, r.outlineLevel ?? 0);
-        const { xml } = sheetFrame(ws, { hyperlinks: "", links: 0, notes: false, rowDepth: this.#rowDepth });
+        const { xml } = sheetFrame(ws, { styles: ctx.styles, hyperlinks: "", links: 0, notes: false, rowDepth: this.#rowDepth });
         this.#head = xml.slice(0, xml.indexOf(SHEET_DATA));
         this.#entry = await ctx.zip.entry(`xl/worksheets/sheet${this.#index + 1}.xml`);
         await this.#entry.write(enc.encode(this.#head));
