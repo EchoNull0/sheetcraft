@@ -1,7 +1,7 @@
-import { CellError, Workbook, type CellValue, type DataValidation, type DefinedName, type Note, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
+import { CellError, Workbook, type CellValue, type DataValidation, type DefinedName, type Note, type TextRun, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
 import { attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
-import { readStyleSheet, type Style } from "./styles.js";
+import { readFont, readStyleSheet, type Style } from "./styles.js";
 import { decodeAddress, decodeRange, encodeRange } from "./address.js";
 import { readZip } from "./zip.js";
 import { palettes, readIndexedColors, readThemeColors, type Palette } from "./color.js";
@@ -11,14 +11,29 @@ const dec = new TextDecoder();
 
 const bool = (v: string | undefined) => v === "1" || v === "true";
 
+/** A shared or inline string: its text, and runs when it has rich-text runs. */
+interface StringItem {
+  text: string;
+  runs?: TextRun[];
+}
+
 /** Text of a shared/inline string item: plain <t>, or rich-text runs <r><t>. Phonetic runs are skipped. */
-function stringItem(si: XmlElement): string {
-  let s = "";
+function stringItem(si: XmlElement): StringItem {
+  const runs: TextRun[] = [];
+  let rich = false;
   for (const c of kids(si)) {
-    if (c.name === "t") s += text(c);
-    else if (c.name === "r") for (const t of kids(c, "t")) s += text(t);
+    if (c.name === "t") runs.push({ text: unescapeOoxml(text(c)) });
+    else if (c.name === "r") {
+      rich = true;
+      const t = kids(c, "t").map((e) => unescapeOoxml(text(e))).join("");
+      const rPr = kid(c, "rPr");
+      const font = rPr ? readFont(rPr) : undefined;
+      runs.push(font && Object.keys(font).length ? { text: t, font } : { text: t });
+    }
   }
-  return unescapeOoxml(s);
+  const out: StringItem = { text: runs.map((r) => r.text).join("") };
+  if (rich) out.runs = runs;
+  return out;
 }
 
 export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
@@ -36,7 +51,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
 
   // shared strings
   const sstPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "sharedStrings")?.target;
-  const sst: string[] = [];
+  const sst: StringItem[] = [];
   if (sstPath && files.has(sstPath)) {
     for (const si of kids(parseXml(dec.decode(files.get(sstPath)!)), "si")) sst.push(stringItem(si));
   }
@@ -104,10 +119,12 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         const fEl = kid(c, "f");
         const raw = vEl ? text(vEl) : undefined;
         let value: CellValue = null;
-        if (t === "s") value = raw !== undefined ? (sst[Number(raw)] ?? "") : null;
-        else if (t === "inlineStr") {
+        let runs: TextRun[] | undefined;
+        if (t === "s" || t === "inlineStr") {
           const is = kid(c, "is");
-          value = is ? stringItem(is) : "";
+          const item = t === "s" ? (raw !== undefined ? (sst[Number(raw)] ?? { text: "" }) : undefined) : is ? stringItem(is) : { text: "" };
+          value = item ? item.text : null;
+          runs = item?.runs;
         } else if (t === "str") value = raw !== undefined ? unescapeOoxml(raw) : null;
         else if (t === "b") value = raw !== undefined ? raw === "1" || raw === "true" : null;
         else if (t === "e") value = raw !== undefined ? new CellError(raw) : null;
@@ -123,6 +140,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         if (value === null && formula === undefined && fmt === undefined && style === undefined && styleName === undefined) continue;
         const cell = ws.cell(rowNum, colNum);
         cell.value = value;
+        if (runs) cell.richText = runs;
         if (formula !== undefined) cell.formula = formula;
         if (fmt !== undefined) cell.numFmt = fmt;
         if (style !== undefined) cell.style = style;
@@ -177,7 +195,7 @@ function readNotes(files: Map<string, Uint8Array>, rels: Map<string, Rel>, ws: W
     for (const c of list ? kids(list, "comment") : []) {
       if (!c.attrs.ref) continue;
       const t = kid(c, "text");
-      const note: Note = { text: t ? stringItem(t) : "" };
+      const note: Note = { text: t ? stringItem(t).text : "" };
       const author = authors[Number(c.attrs.authorId)];
       if (author) note.author = author;
       const { top: row, left: col } = decodeRange(c.attrs.ref);

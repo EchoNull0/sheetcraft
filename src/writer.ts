@@ -1,9 +1,9 @@
-import { CellError, type Cell, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
+import { CellError, type Cell, type TextRun, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange } from "./address.js";
 import { escapeAttr, escapeText, kids, type XmlElement } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
-import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, type Font, type NamedStyle, type Style } from "./styles.js";
+import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, runPropsXml, stableKey, type Font, type NamedStyle, type Style } from "./styles.js";
 import {
   BOOK_ORDER, PartCopier, RelMap, SHEET_ORDER, STYLE_ORDER, bookSources, carriedXml, escA, nsOf, relType, relative, rootAttrs, serialize, sheetSources,
   type Carried, type SheetSource,
@@ -52,7 +52,7 @@ class StyleTable {
   private readonly styleXfs: string[] = [`<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>`];
   private readonly styleEntries: string[] = [`<cellStyle name="Normal" xfId="0" builtinId="0"/>`];
   constructor(
-    private readonly defaultFont: Font,
+    readonly defaultFont: Font,
     /** styles.xml of the file this workbook was read from: its conditional formats, table styles, … are kept. */
     private readonly source?: { root: XmlElement; parts: Carried[] },
     namedStyles: readonly NamedStyle[] = [],
@@ -144,25 +144,28 @@ class StyleTable {
 
 class SharedStrings {
   readonly index = new Map<string, number>();
+  /** Item bodies (the inside of <si>). */
   readonly list: string[] = [];
   count = 0;
-  id(s: string): number {
+  /** Index of a plain string, or of rich text given as runs whose fonts are already complete. */
+  id(s: string, runs?: readonly TextRun[]): number {
     this.count++;
-    let i = this.index.get(s);
+    const k = runs ? "r" + stableKey(runs) : "p" + s;
+    let i = this.index.get(k);
     if (i === undefined) {
       i = this.list.length;
-      this.list.push(s);
-      this.index.set(s, i);
+      this.list.push(runs ? runs.map((r) => `<r>${r.font ? runPropsXml(r.font) : ""}${tXml(r.text)}</r>`).join("") : tXml(s));
+      this.index.set(k, i);
     }
     return i;
   }
   toXml(): string {
-    const items = this.list
-      .map((s) => `<si><t${/^\s|\s$|\n/.test(s) ? ' xml:space="preserve"' : ""}>${escapeText(s)}</t></si>`)
-      .join("");
+    const items = this.list.map((s) => `<si>${s}</si>`).join("");
     return HEAD + `<sst xmlns="${NS_MAIN}" count="${this.count}" uniqueCount="${this.list.length}">${items}</sst>`;
   }
 }
+
+const tXml = (s: string) => `<t${/^\s|\s$|\n/.test(s) ? ' xml:space="preserve"' : ""}>${escapeText(s)}</t>`;
 
 interface SheetOut {
   xml: string;
@@ -444,6 +447,18 @@ function notesVml(sheetIndex: number, notes: Cell[]): string {
   );
 }
 
+/**
+ * The runs to write for a cell's rich text, or undefined to write it plain. Empty runs are dropped,
+ * and run fonts are completed from the cell's font, as Excel writes them, so the result does not
+ * depend on how a reader fills in missing properties.
+ */
+function richRuns(c: Cell, defaultFont: Font): TextRun[] | undefined {
+  const runs = c.richText?.filter((r) => r.text !== "");
+  if (!runs?.length) return undefined;
+  const cellFont = { ...defaultFont, ...c.style?.font };
+  return runs.map((r) => (r.font ? { text: r.text, font: { ...cellFont, ...r.font } } : { text: r.text }));
+}
+
 function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable, date1904: boolean): string {
   let fmt = c.numFmt;
   const v = c.value;
@@ -462,7 +477,7 @@ function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable,
   if (typeof v === "string") {
     if (v.length > 32767) throw new Error(`${ws.name}!${r}: text longer than 32767 characters`);
     if (f) return `<c r="${r}"${sAttr} t="str">${f}<v>${escapeText(v)}</v></c>`;
-    return `<c r="${r}"${sAttr} t="s"><v>${sst.id(v)}</v></c>`;
+    return `<c r="${r}"${sAttr} t="s"><v>${sst.id(v, richRuns(c, styles.defaultFont))}</v></c>`;
   }
   if (typeof v === "boolean") return `<c r="${r}"${sAttr} t="b">${f}<v>${v ? 1 : 0}</v></c>`;
   if (v instanceof Date) {

@@ -2,7 +2,7 @@ import { Workbook } from "./workbook.js";
 import { readWorkbook } from "./reader.js";
 import { writeWorkbook } from "./writer.js";
 
-export { Workbook, Worksheet, Cell, CellError, listFormula, type Note, type DataValidation, type ValidationType, type ValidationOperator, type CellValue, type ColumnInfo, type RowInfo, type Freeze, type DefinedName } from "./workbook.js";
+export { Workbook, Worksheet, Cell, CellError, listFormula, type Note, type TextRun, type DataValidation, type ValidationType, type ValidationOperator, type CellValue, type ColumnInfo, type RowInfo, type Freeze, type DefinedName } from "./workbook.js";
 export { encodeAddress, decodeAddress, encodeRange, decodeRange, colToName, nameToCol, type Range } from "./address.js";
 export type { Style, Font, Fill, PatternFill, GradientFill, GradientStop, PatternType, Border, BorderSide, BorderLineStyle, Alignment, Protection, Color, UnderlineStyle, NamedStyle } from "./styles.js";
 export { dateToSerial, serialToDate, isDateFormat } from "./numfmt.js";

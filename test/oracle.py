@@ -4,6 +4,8 @@
   oracle.py make SPEC OUT     build an xlsx from a JSON spec with openpyxl
   oracle.py rich OUT          build an xlsx with parts sheetcraft does not model (charts, pictures, …)
   oracle.py inspect FILE      print those parts as JSON
+  oracle.py runs FILE         print rich-text cells as runs
+  oracle.py makeruns SPEC OUT build an xlsx with rich-text cells
 """
 import datetime as dt
 import json
@@ -394,7 +396,65 @@ def inspect(path):
     print(json.dumps(out, ensure_ascii=False, default=str))
 
 
+def runs_out(path):
+    from openpyxl.cell.rich_text import CellRichText
+
+    wb = openpyxl.load_workbook(path, rich_text=True)
+    out = {}
+    for ws in wb.worksheets:
+        for _, c in sorted(ws._cells.items()):
+            v = c.value
+            if isinstance(v, CellRichText):
+                runs = []
+                for part in v:
+                    if isinstance(part, str):
+                        runs.append({"text": part})
+                    else:
+                        f = part.font
+                        font = drop_none({
+                            "name": f.rFont, "size": f.sz, "bold": f.b, "italic": f.i, "strike": f.strike,
+                            "underline": f.u, "color": color_out(f.color), "vertAlign": f.vertAlign,
+                        })
+                        runs.append({"text": part.text, "font": font})
+                out[f"{ws.title}!{c.coordinate}"] = runs
+            elif isinstance(v, str):
+                out[f"{ws.title}!{c.coordinate}"] = v
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def make_runs(spec_path, out):
+    """Spec: {"Sheet!A1": [{"text": ..., "font": {...}} | {"text": ...}], ...}"""
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    spec = json.load(open(spec_path, encoding="utf-8"))
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for ref, runs in spec.items():
+        sheet, addr = ref.split("!")
+        ws = wb[sheet] if sheet in wb.sheetnames else wb.create_sheet(sheet)
+        parts = []
+        for r in runs:
+            f = r.get("font")
+            if f is None:
+                parts.append(r["text"])
+                continue
+            color = f.get("color", {}).get("rgb")
+            parts.append(TextBlock(InlineFont(
+                rFont=f.get("name"), sz=f.get("size"), b=f.get("bold"), i=f.get("italic"), strike=f.get("strike"),
+                u=f.get("underline"), color=color, vertAlign=f.get("vertAlign"),
+            ), r["text"]))
+        ws[addr] = CellRichText(parts)
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "runs":
+        runs_out(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "makeruns":
+        make_runs(sys.argv[2], sys.argv[3])
+        sys.exit()
     if sys.argv[1] == "dump":
         dump(sys.argv[2])
     elif sys.argv[1] == "rich":

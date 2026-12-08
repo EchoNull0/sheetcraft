@@ -1,5 +1,5 @@
 import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
-import type { Color, Font, NamedStyle, Style } from "./styles.js";
+import { deepFreeze, type Color, type Font, type NamedStyle, type Style } from "./styles.js";
 import { palettes, resolveColor } from "./color.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
@@ -12,8 +12,47 @@ export class CellError {
 
 export type CellValue = string | number | boolean | Date | CellError | null;
 
+/**
+ * A piece of text with its own font, for text that is partly bold, colored, etc. A run without a
+ * font uses the cell's font. A run's font is complete as Excel writes it; when writing, missing
+ * properties are filled in from the cell's font.
+ */
+export interface TextRun {
+  text: string;
+  font?: Font;
+}
+
 export class Cell {
-  value: CellValue = null;
+  #value: CellValue = null;
+  #richText?: readonly TextRun[];
+  /** The value. Setting it drops `richText`. Rich text reads as its plain string. */
+  get value(): CellValue {
+    return this.#value;
+  }
+  set value(v: CellValue) {
+    this.#value = v;
+    this.#richText = undefined;
+  }
+  /**
+   * Text with formatting inside the cell, as runs; undefined for plain text. Setting it also sets
+   * `value` to the joined text; the runs are copied and frozen, so assign a new array to change them.
+   * Formula results are always plain.
+   */
+  get richText(): readonly TextRun[] | undefined {
+    return this.#richText;
+  }
+  set richText(runs: readonly TextRun[] | undefined) {
+    if (runs === undefined) {
+      this.#richText = undefined;
+      return;
+    }
+    const copy = runs.map((r) => {
+      if (typeof r?.text !== "string") throw new TypeError("a text run needs a text string");
+      return deepFreeze(r.font ? { text: r.text, font: copyFont(r.font) } : { text: r.text });
+    });
+    this.#value = copy.map((r) => r.text).join("");
+    this.#richText = Object.freeze(copy);
+  }
   /** Formula without the leading "=". `value` holds the last calculated result, if any. */
   formula?: string;
   /** Number format code, e.g. "0.00%" or "yyyy-mm-dd". Undefined means General. */
@@ -52,12 +91,14 @@ export class Cell {
 
 /**
  * A cell note. Excel usually starts the text with "Author:" on its own line; that is part of `text`.
- * Rich text inside a note is read as plain text.
+ * Formatting inside a note's text is read as plain text.
  */
 export interface Note {
   text: string;
   author?: string;
 }
+
+const copyFont = (f: Font): Font => (f.color ? { ...f, color: { ...f.color } } : { ...f });
 
 const key = (row: number, col: number) => row * 16385 + col;
 

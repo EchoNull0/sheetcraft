@@ -22,6 +22,8 @@ ws.cell("C1").style = { font: { italic: true, size: 16, name: "Arial" } };
 // a named cell style (font only, so the CSV is unchanged)
 wb.cellStyles.push({ name: "Checked", style: { font: { bold: true, italic: true } } });
 wb.applyCellStyle(ws.cell("A3"), "Checked");
+// rich text (row 5 is not in the CSV check)
+ws.cell("A5").richText = [{ text: "plain " }, { text: "bold red", font: { bold: true, color: { rgb: "FFFF0000" } } }];
 // layout
 ws.set("A6", "merged");
 ws.merge("A6:B6");
@@ -87,6 +89,11 @@ const checks = [
   ["E1 link", back.getCell("E1")?.hyperlink === "https://example.com/"],
   ["list validation", back.validations.some((v) => v.type === "list" && v.ref === "F2:F5" && v.formula1 === '"Yes,No"' && v.error === "Pick one")],
   ["whole validation", back.validations.some((v) => v.type === "whole" && v.ref === "G2" && v.formula1 === "1" && v.formula2 === "10" && v.prompt === "1 to 10")],
+  ["A5 rich text", back.get("A5") === "plain bold red" && (() => {
+    const runs = back.getCell("A5")?.richText ?? [];
+    const last = runs[runs.length - 1];
+    return runs.map((r) => r.text).join("") === "plain bold red" && last?.text.endsWith("bold red") && last.font?.bold === true && last.font?.color?.rgb === "FFFF0000" && !runs[0].font?.bold;
+  })()],
   ["A2 note", back.getCell("A2")?.note?.text === "checked by Ann"],
   ["D5 note", back.getCell("D5")?.note?.text === "note on an empty cell"],
   ["name Total", wbBack.names.some((n) => n.name === "Total" && n.ref.replace(/'/g, "") === "Data!$A$2:$C$2")],
@@ -99,7 +106,7 @@ for (const [name, pass] of checks) {
 }
 if (!ok) {
   console.error("styles:", JSON.stringify(back.cells().slice(0, 3).map((c) => [c.address, c.style])));
-  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
+  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, a5: back.getCell("A5")?.richText, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
   process.exit(1);
 }
 console.log("LibreOffice read the file as expected");

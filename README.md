@@ -39,6 +39,20 @@ Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme co
 
 Named cell styles (Excel's Cell Styles gallery: "Good", "Heading 1", your own) are in `wb.cellStyles`, and `cell.styleName` says which one a cell is based on. `wb.applyCellStyle(cell, "Good")` sets the name, the style and the number format together; setting `styleName` alone only records the name, since `style` and `numFmt` are what the cell shows. To add one: `wb.cellStyles.push({ name: "Total", style: { font: { bold: true } }, numFmt: "#,##0" })`.
 
+### Rich text
+
+Text with formatting inside one cell is a list of runs:
+
+```ts
+ws.cell("A1").richText = [
+  { text: "Total: " },
+  { text: "42", font: { bold: true, color: { rgb: "C00000" } } },
+];
+ws.get("A1");                           // "Total: 42"
+```
+
+`cell.value` is always the plain text, so code that only wants text never sees runs. Setting `richText` sets the value; setting `value` drops the runs. A run without a font uses the cell's font, and a run's font is filled in from the cell's font when written. Runs read from a file are frozen; assign a new array to change them.
+
 ### Layout
 
 ```ts
@@ -75,7 +89,7 @@ Formulas are written without "=". Writing checks the rule and throws on a bad ra
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
-Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles.
+Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles, rich text in cells.
 
 Layout: merged cells, column widths and hidden columns, row heights and hidden rows, row and column groups (`outlineLevel`, `collapsed`), frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
 
@@ -85,7 +99,7 @@ Data validation: lists, whole and decimal numbers, dates, times, text length, cu
 
 Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, conditional formatting, autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
-Not kept yet: rich text in cells, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
+Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
 Planned: streaming for large files and an exceljs-compatible layer.
 

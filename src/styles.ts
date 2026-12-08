@@ -143,7 +143,9 @@ const flag = (el: XmlElement | undefined) => (el ? el.attrs.val === undefined ||
 export function readFont(el: XmlElement): Font {
   const f: Font = {};
   const v = (name: string) => kid(el, name)?.attrs.val;
-  if (v("name") !== undefined) f.name = v("name");
+  // <rFont> in rich-text run properties, <name> in styles.xml
+  const name = v("name") ?? v("rFont");
+  if (name !== undefined) f.name = name;
   if (v("sz") !== undefined) f.size = Number(v("sz"));
   if (flag(kid(el, "b"))) f.bold = true;
   if (flag(kid(el, "i"))) f.italic = true;
@@ -329,7 +331,16 @@ export function normRgb(s: string): string {
 export const DEFAULT_FONT: Font = { name: "Calibri", size: 11, family: 2, scheme: "minor" };
 
 export function fontXml(f: Font): string {
-  let s = "<font>";
+  return `<font>${fontProps(f, "name")}</font>`;
+}
+
+/** Run properties of a rich-text run: the same as a font, but the name is <rFont>. */
+export function runPropsXml(f: Font): string {
+  return `<rPr>${fontProps(f, "rFont")}</rPr>`;
+}
+
+function fontProps(f: Font, nameTag: string): string {
+  let s = "";
   if (f.bold) s += "<b/>";
   if (f.italic) s += "<i/>";
   if (f.strike) s += "<strike/>";
@@ -337,11 +348,11 @@ export function fontXml(f: Font): string {
   if (f.vertAlign) s += `<vertAlign val="${f.vertAlign}"/>`;
   if (f.size !== undefined) s += `<sz val="${f.size}"/>`;
   s += colorXml("color", f.color);
-  if (f.name !== undefined) s += `<name val="${escapeAttr(f.name)}"/>`;
+  if (f.name !== undefined) s += `<${nameTag} val="${escapeAttr(f.name)}"/>`;
   if (f.family !== undefined) s += `<family val="${f.family}"/>`;
   if (f.charset !== undefined) s += `<charset val="${f.charset}"/>`;
   if (f.scheme !== undefined) s += `<scheme val="${f.scheme}"/>`;
-  return s + "</font>";
+  return s;
 }
 
 export function fillXml(f: Fill): string {
