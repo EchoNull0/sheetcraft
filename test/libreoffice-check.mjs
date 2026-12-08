@@ -77,7 +77,8 @@ const checks = [
   ["D width about 25", Math.abs((back.columns.get(4)?.width ?? 0) - 25) < 1],
   ["row 7 height about 30", Math.abs((back.rows.get(7)?.height ?? 0) - 30) < 1],
   ["first row frozen", back.freeze?.rows === 1 && back.freeze?.cols === 0],
-  ["A7:B7 link kept as a range", back.getCell("A7")?.hyperlink === "https://example.com/wide" && back.getCell("A7")?.hyperlinkRange === "A7:B7"],
+  // LibreOffice keeps links per cell, so it saves the A7:B7 range link back on A7 alone.
+  ["A7 range link opened", back.getCell("A7")?.hyperlink === "https://example.com/wide"],
   ["E1 link", back.getCell("E1")?.hyperlink === "https://example.com/"],
   ["list validation", back.validations.some((v) => v.type === "list" && v.ref === "F2:F5" && v.formula1 === '"Yes,No"' && v.error === "Pick one")],
   ["whole validation", back.validations.some((v) => v.type === "whole" && v.ref === "G2" && v.formula1 === "1" && v.formula2 === "10" && v.prompt === "1 to 10")],
