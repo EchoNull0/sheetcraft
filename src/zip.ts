@@ -11,8 +11,9 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
-export function crc32(data: Uint8Array): number {
-  let c = 0xffffffff;
+/** CRC-32 of data; pass the CRC so far to continue it over another chunk. */
+export function crc32(data: Uint8Array, crc = 0): number {
+  let c = (crc ^ 0xffffffff) >>> 0;
   for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
@@ -55,63 +56,229 @@ export interface ZipEntry {
 // Fixed timestamp (1980-01-01 00:00) so identical workbooks produce identical bytes.
 const DOS_TIME = 0;
 const DOS_DATE = (0 << 9) | (1 << 5) | 1;
+const MAX32 = 0xffffffff;
+const enc = new TextEncoder();
+
+/** Where a ZipWriter puts its bytes. Writes are awaited in order, so a slow sink slows the writer. */
+export interface ByteSink {
+  write(chunk: Uint8Array): Promise<void> | void;
+}
+
+interface Central {
+  name: Uint8Array;
+  method: number;
+  /** General purpose flags: UTF-8 names, plus bit 3 when sizes follow the data. */
+  flags: number;
+  crc: number;
+  csize: number;
+  usize: number;
+  offset: number;
+}
+
+function localHeader(c: Omit<Central, "offset">): Uint8Array {
+  const local = new Uint8Array(30 + c.name.length);
+  const lv = new DataView(local.buffer);
+  lv.setUint32(0, 0x04034b50, true);
+  lv.setUint16(4, 20, true);
+  lv.setUint16(6, c.flags, true);
+  lv.setUint16(8, c.method, true);
+  lv.setUint16(10, DOS_TIME, true);
+  lv.setUint16(12, DOS_DATE, true);
+  lv.setUint32(14, c.crc, true);
+  lv.setUint32(18, c.csize, true);
+  lv.setUint32(22, c.usize, true);
+  lv.setUint16(26, c.name.length, true);
+  local.set(c.name, 30);
+  return local;
+}
+
+/**
+ * Writes a ZIP file front to back, so it can be sent while it is being made. Entries are added
+ * whole (add) or streamed (entry); ZIP64 records are used where sizes or offsets pass 4 GiB.
+ */
+export class ZipWriter {
+  private offset = 0;
+  private readonly central: Central[] = [];
+  private open = false;
+  private done = false;
+  constructor(
+    private readonly sink: ByteSink,
+    /** Use ZIP64 records everywhere, even for small files (to test readers). */
+    private readonly forceZip64 = false,
+  ) {}
+
+  /** Bytes written so far. */
+  get size(): number {
+    return this.offset;
+  }
+
+  private async out(b: Uint8Array) {
+    this.offset += b.length;
+    await this.sink.write(b);
+  }
+
+  private claim() {
+    if (this.done) throw new Error("the ZIP file is already finished");
+    if (this.open) throw new Error("finish the open ZIP entry first");
+  }
+
+  /** Add an entry whose data is all here. Stored instead of deflated when that is smaller. */
+  async add(name: string, data: Uint8Array): Promise<void> {
+    this.claim();
+    this.open = true;
+    try {
+      const crc = crc32(data);
+      let body = await deflateRaw(data);
+      let method = 8;
+      if (body.length >= data.length) {
+        body = data;
+        method = 0;
+      }
+      if (body.length >= MAX32 || data.length >= MAX32) throw new Error(`${name}: an entry of 4 GiB or more must be streamed`);
+      const c: Central = { name: enc.encode(name), method, flags: 0x0800, crc, csize: body.length, usize: data.length, offset: this.offset };
+      await this.out(localHeader(c));
+      await this.out(body);
+      this.central.push(c);
+    } finally {
+      this.open = false;
+    }
+  }
+
+  /**
+   * Start a deflated entry of unknown size. Write its data with the returned write(), then close();
+   * nothing else can be added until then. The sizes and CRC follow the data (a data descriptor).
+   */
+  async entry(name: string): Promise<{ write(chunk: Uint8Array): Promise<void>; close(): Promise<void> }> {
+    this.claim();
+    this.open = true;
+    const c: Central = { name: enc.encode(name), method: 8, flags: 0x0808, crc: 0, csize: 0, usize: 0, offset: this.offset };
+    await this.out(localHeader(c));
+    const cs = new CompressionStream("deflate-raw");
+    const w = cs.writable.getWriter();
+    const r = cs.readable.getReader();
+    const pump = (async () => {
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) return;
+        c.csize += value.length;
+        await this.out(value);
+      }
+    })();
+    // If the sink fails, pending writes into the compressor must fail too instead of waiting forever.
+    pump.catch((e) => w.abort(e).catch(() => {}));
+    let closed = false;
+    return {
+      write: async (chunk: Uint8Array) => {
+        if (closed) throw new Error(`${name}: entry already closed`);
+        if (!chunk.length) return;
+        c.crc = crc32(chunk, c.crc);
+        c.usize += chunk.length;
+        await w.write(chunk as unknown as BufferSource);
+      },
+      close: async () => {
+        if (closed) throw new Error(`${name}: entry already closed`);
+        closed = true;
+        await w.close();
+        await pump;
+        const big = this.forceZip64 || c.csize >= MAX32 || c.usize >= MAX32;
+        const dd = new Uint8Array(big ? 24 : 16);
+        const dv = new DataView(dd.buffer);
+        dv.setUint32(0, 0x08074b50, true);
+        dv.setUint32(4, c.crc, true);
+        if (big) {
+          dv.setBigUint64(8, BigInt(c.csize), true);
+          dv.setBigUint64(16, BigInt(c.usize), true);
+        } else {
+          dv.setUint32(8, c.csize, true);
+          dv.setUint32(12, c.usize, true);
+        }
+        await this.out(dd);
+        this.central.push(c);
+        this.open = false;
+      },
+    };
+  }
+
+  /** Write the central directory. The ZIP file is complete after this. */
+  async finish(): Promise<void> {
+    this.claim();
+    this.done = true;
+    const force = this.forceZip64;
+    const cdStart = this.offset;
+    const parts: Uint8Array[] = [];
+    for (const c of this.central) {
+      // ZIP64 extra field: only the values that do not fit, in this order.
+      const wide = [c.usize, c.csize, c.offset].filter((x) => force || x >= MAX32);
+      const extra = wide.length ? 4 + 8 * wide.length : 0;
+      const cen = new Uint8Array(46 + c.name.length + extra);
+      const cv = new DataView(cen.buffer);
+      const version = extra ? 45 : 20;
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, version, true);
+      cv.setUint16(6, version, true);
+      cv.setUint16(8, c.flags, true);
+      cv.setUint16(10, c.method, true);
+      cv.setUint16(12, DOS_TIME, true);
+      cv.setUint16(14, DOS_DATE, true);
+      cv.setUint32(16, c.crc, true);
+      const clamp = (x: number) => (force || x >= MAX32 ? MAX32 : x);
+      cv.setUint32(20, clamp(c.csize), true);
+      cv.setUint32(24, clamp(c.usize), true);
+      cv.setUint16(28, c.name.length, true);
+      cv.setUint16(30, extra, true);
+      cv.setUint32(42, clamp(c.offset), true);
+      cen.set(c.name, 46);
+      if (extra) {
+        let p = 46 + c.name.length;
+        cv.setUint16(p, 0x0001, true);
+        cv.setUint16(p + 2, extra - 4, true);
+        p += 4;
+        for (const x of wide) {
+          cv.setBigUint64(p, BigInt(x), true);
+          p += 8;
+        }
+      }
+      parts.push(cen);
+    }
+    const cd = concat(parts);
+    await this.out(cd);
+    const n = this.central.length;
+    const zip64 = force || n >= 0xffff || cdStart >= MAX32 || cd.length >= MAX32;
+    if (zip64) {
+      const at = this.offset;
+      const rec = new Uint8Array(56 + 20);
+      const rv = new DataView(rec.buffer);
+      rv.setUint32(0, 0x06064b50, true);
+      rv.setBigUint64(4, 44n, true);
+      rv.setUint16(12, 45, true);
+      rv.setUint16(14, 45, true);
+      rv.setBigUint64(24, BigInt(n), true);
+      rv.setBigUint64(32, BigInt(n), true);
+      rv.setBigUint64(40, BigInt(cd.length), true);
+      rv.setBigUint64(48, BigInt(cdStart), true);
+      // Locator
+      rv.setUint32(56, 0x07064b50, true);
+      rv.setBigUint64(64, BigInt(at), true);
+      rv.setUint32(72, 1, true);
+      await this.out(rec);
+    }
+    const end = new Uint8Array(22);
+    const ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, zip64 ? 0xffff : n, true);
+    ev.setUint16(10, zip64 ? 0xffff : n, true);
+    ev.setUint32(12, zip64 ? MAX32 : cd.length, true);
+    ev.setUint32(16, zip64 ? MAX32 : cdStart, true);
+    await this.out(end);
+  }
+}
 
 export async function writeZip(entries: ZipEntry[]): Promise<Uint8Array> {
-  const enc = new TextEncoder();
-  const parts: Uint8Array[] = [];
-  const central: Uint8Array[] = [];
-  let offset = 0;
-  for (const e of entries) {
-    const name = enc.encode(e.name);
-    const crc = crc32(e.data);
-    let body = await deflateRaw(e.data);
-    let method = 8;
-    if (body.length >= e.data.length) {
-      body = e.data;
-      method = 0;
-    }
-    if (offset > 0xfffffffe || body.length > 0xfffffffe) throw new Error("ZIP64 is not supported yet");
-    const local = new Uint8Array(30 + name.length);
-    const lv = new DataView(local.buffer);
-    lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0x0800, true); // UTF-8 names
-    lv.setUint16(8, method, true);
-    lv.setUint16(10, DOS_TIME, true);
-    lv.setUint16(12, DOS_DATE, true);
-    lv.setUint32(14, crc, true);
-    lv.setUint32(18, body.length, true);
-    lv.setUint32(22, e.data.length, true);
-    lv.setUint16(26, name.length, true);
-    local.set(name, 30);
-    const cen = new Uint8Array(46 + name.length);
-    const cv = new DataView(cen.buffer);
-    cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);
-    cv.setUint16(6, 20, true);
-    cv.setUint16(8, 0x0800, true);
-    cv.setUint16(10, method, true);
-    cv.setUint16(12, DOS_TIME, true);
-    cv.setUint16(14, DOS_DATE, true);
-    cv.setUint32(16, crc, true);
-    cv.setUint32(20, body.length, true);
-    cv.setUint32(24, e.data.length, true);
-    cv.setUint16(28, name.length, true);
-    cv.setUint32(42, offset, true);
-    cen.set(name, 46);
-    parts.push(local, body);
-    central.push(cen);
-    offset += local.length + body.length;
-  }
-  const cenBytes = concat(central);
-  const end = new Uint8Array(22);
-  const ev = new DataView(end.buffer);
-  ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(8, entries.length, true);
-  ev.setUint16(10, entries.length, true);
-  ev.setUint32(12, cenBytes.length, true);
-  ev.setUint32(16, offset, true);
-  return concat([...parts, cenBytes, end]);
+  const chunks: Uint8Array[] = [];
+  const zip = new ZipWriter({ write: (c) => void chunks.push(c) });
+  for (const e of entries) await zip.add(e.name, e.data);
+  await zip.finish();
+  return concat(chunks);
 }
 
 export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>> {
@@ -124,21 +291,58 @@ export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>>
     }
   }
   if (eocd < 0) throw new Error("not a ZIP file (no end of central directory)");
-  const count = v.getUint16(eocd + 10, true);
+  let count = v.getUint16(eocd + 10, true);
   let p = v.getUint32(eocd + 16, true);
-  if (count === 0xffff || p === 0xffffffff) throw new Error("ZIP64 is not supported yet");
+  if (count === 0xffff || p === MAX32 || v.getUint32(eocd + 12, true) === MAX32) {
+    const loc = eocd - 20;
+    if (loc < 0 || v.getUint32(loc, true) !== 0x07064b50) {
+      if (p === MAX32) throw new Error("corrupt ZIP64 file (no end of central directory locator)");
+    } else {
+      const z = Number(v.getBigUint64(loc + 8, true));
+      if (z + 56 > buf.length || v.getUint32(z, true) !== 0x06064b50) throw new Error("corrupt ZIP64 end of central directory");
+      count = Number(v.getBigUint64(z + 32, true));
+      p = Number(v.getBigUint64(z + 48, true));
+    }
+  }
   const dec = new TextDecoder();
   const out = new Map<string, Uint8Array>();
   for (let i = 0; i < count; i++) {
-    if (v.getUint32(p, true) !== 0x02014b50) throw new Error("corrupt ZIP central directory");
+    if (p + 46 > buf.length || v.getUint32(p, true) !== 0x02014b50) throw new Error("corrupt ZIP central directory");
     const method = v.getUint16(p + 10, true);
     const crc = v.getUint32(p + 16, true);
-    const csize = v.getUint32(p + 20, true);
+    let csize = v.getUint32(p + 20, true);
+    let usize = v.getUint32(p + 24, true);
     const nlen = v.getUint16(p + 28, true);
     const xlen = v.getUint16(p + 30, true);
     const clen = v.getUint16(p + 32, true);
-    const lho = v.getUint32(p + 42, true);
+    let lho = v.getUint32(p + 42, true);
     const name = dec.decode(buf.subarray(p + 46, p + 46 + nlen));
+    if (usize === MAX32 || csize === MAX32 || lho === MAX32) {
+      // ZIP64 extra field holds the values that did not fit, in this order.
+      let x = p + 46 + nlen;
+      const xend = x + xlen;
+      let found = false;
+      while (x + 4 <= xend) {
+        const id = v.getUint16(x, true);
+        const len = v.getUint16(x + 2, true);
+        if (id === 0x0001) {
+          let q = x + 4;
+          const next = () => {
+            if (q + 8 > x + 4 + len) throw new Error(`corrupt ZIP64 extra field: ${name}`);
+            const n = Number(v.getBigUint64(q, true));
+            q += 8;
+            return n;
+          };
+          if (usize === MAX32) usize = next();
+          if (csize === MAX32) csize = next();
+          if (lho === MAX32) lho = next();
+          found = true;
+          break;
+        }
+        x += 4 + len;
+      }
+      if (!found) throw new Error(`ZIP64 sizes missing: ${name}`);
+    }
     p += 46 + nlen + xlen + clen;
     if (v.getUint32(lho, true) !== 0x04034b50) throw new Error(`corrupt ZIP local header: ${name}`);
     const start = lho + 30 + v.getUint16(lho + 26, true) + v.getUint16(lho + 28, true);
@@ -147,6 +351,7 @@ export async function readZip(buf: Uint8Array): Promise<Map<string, Uint8Array>>
     if (method === 0) data = raw.slice();
     else if (method === 8) data = await inflateRaw(raw);
     else throw new Error(`unsupported ZIP compression method ${method}: ${name}`);
+    if (data.length !== usize) throw new Error(`ZIP size mismatch: ${name}`);
     if (crc32(data) !== crc) throw new Error(`ZIP CRC mismatch: ${name}`);
     if (!name.endsWith("/")) out.set(name, data);
   }

@@ -332,6 +332,24 @@ export class Worksheet {
   }
 }
 
+/**
+ * Remove and return the cells in rows up to `lastRow`, row-major. For the streaming writer, which
+ * writes rows out and forgets them.
+ */
+export function takeCells(ws: Worksheet, lastRow: number): Cell[] {
+  const map = ws["map"];
+  const out: Cell[] = [];
+  for (const [k, c] of map)
+    if (c.row <= lastRow) {
+      out.push(c);
+      map.delete(k);
+    }
+  return out.sort((a, b) => a.row - b.row || a.col - b.col);
+}
+
+/** Number of cells a sheet holds. */
+export const cellCount = (ws: Worksheet) => ws["map"].size;
+
 export function validateSheetName(name: string) {
   if (name.length < 1 || name.length > 31) throw new Error(`sheet name must be 1-31 characters: "${name}"`);
   if (/[\\/?*[\]:]/.test(name)) throw new Error(`sheet name contains a forbidden character: "${name}"`);

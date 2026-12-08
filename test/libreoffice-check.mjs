@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Workbook, CellError, read, write } from "../dist/src/index.js";
+import { Workbook, WorkbookWriter, CellError, read, write } from "../dist/src/index.js";
 
 const dir = mkdtempSync(join(tmpdir(), "sheetcraft-lo-"));
 const wb = new Workbook();
@@ -143,3 +143,26 @@ if (PY) {
   }
   console.log("LibreOffice opened the round-tripped file with its charts");
 }
+
+// Streamed file: inline strings (with rich text), data descriptors, ZIP64 records.
+for (const opts of [{}, { zip64: "always" }]) {
+  const w = new WorkbookWriter(opts);
+  const bytes = new Response(w.readable).arrayBuffer();
+  const s = await w.addSheet("Stream");
+  s.sheet.column("A").width = 18;
+  await s.addRow(["name", "qty"]);
+  s.sheet.cell("C1").richText = [{ text: "x " }, { text: "bold", font: { bold: true } }];
+  for (let r = 2; r <= 3000; r++) await s.addRow([`item ${r}`, r]);
+  await w.close();
+  const name = opts.zip64 ? "stream64" : "stream";
+  const f = join(dir, `${name}.xlsx`);
+  writeFileSync(f, new Uint8Array(await bytes));
+  execFileSync("soffice", ["--headless", "--convert-to", "csv", "--outdir", dir, f], { stdio: "inherit" });
+  const lines = readFileSync(join(dir, `${name}.csv`), "utf8").trim().split(/\r?\n/);
+  const want = [lines.length === 3000, lines[0] === "name,qty,x bold", lines[2999] === "item 3000,3000,"];
+  if (want.includes(false)) {
+    console.error(`streamed ${name}: ${lines.length} lines`, JSON.stringify([lines[0], lines[2999]]));
+    process.exit(1);
+  }
+}
+console.log("LibreOffice read the streamed files");

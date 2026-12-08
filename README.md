@@ -85,6 +85,33 @@ ws.validations.push(
 
 Formulas are written without "=". Writing checks the rule and throws on a bad range, a missing formula, or text longer than Excel accepts.
 
+### Large files
+
+`WorkbookWriter` writes rows out as you add them, so a sheet of a million rows needs little memory. The file comes out as a stream while it is being made:
+
+```ts
+import { WorkbookWriter } from "sheetcraft";
+import { createWriteStream } from "node:fs";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+const w = new WorkbookWriter();
+const saved = pipeline(Readable.fromWeb(w.readable), createWriteStream("big.xlsx"));
+// in a browser: const blob = new Response(w.readable).blob();
+const s = await w.addSheet("Data");
+s.sheet.column("A").width = 30;          // column settings and freeze: before the first row
+s.sheet.freeze = { rows: 1, cols: 0 };
+await s.addRow(["Id", "Name"]);
+s.sheet.cell("A1").style = { font: { bold: true } };  // the newest row can still be styled
+for (const r of rows) await s.addRow([r.id, r.name]);
+await w.close();
+await saved;
+```
+
+Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`.
+
+Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files and entries past 4 GiB use ZIP64. Any error stops the writer, and whoever reads `readable` gets it too.
+
 ## Supported so far
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
@@ -101,7 +128,9 @@ Editing an existing file keeps what sheetcraft does not model: charts, chartshee
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
-Planned: streaming for large files and an exceljs-compatible layer.
+Large files: streaming writer (`WorkbookWriter`), ZIP64 reading and writing.
+
+Planned: streaming reader for large files and an exceljs-compatible layer.
 
 ## Development
 

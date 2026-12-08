@@ -6,7 +6,7 @@ import { writeZip, type ZipEntry } from "./zip.js";
 import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, runPropsXml, stableKey, type Font, type NamedStyle, type Style } from "./styles.js";
 import {
   BOOK_ORDER, PartCopier, RelMap, SHEET_ORDER, STYLE_ORDER, bookSources, carriedXml, escA, nsOf, relType, relative, rootAttrs, serialize, sheetSources,
-  type Carried, type SheetSource,
+  type BookSource, type Carried, type SheetSource,
 } from "./carry.js";
 
 /** Our elements and kept ones, in schema order. Kept elements follow the slot they were read after. */
@@ -19,7 +19,7 @@ function inOrder(order: string[], gen: Record<string, string>, kept: Map<number,
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
-const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+export const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
 
 const DATE_FMT = "yyyy-mm-dd";
@@ -43,7 +43,7 @@ class Pool {
   }
 }
 
-class StyleTable {
+export class StyleTable {
   /** custom numFmt code → id (≥164) */
   readonly custom = new Map<string, number>();
   readonly fonts: Pool;
@@ -142,7 +142,7 @@ class StyleTable {
   }
 }
 
-class SharedStrings {
+export class SharedStrings {
   readonly index = new Map<string, number>();
   /** Item bodies (the inside of <si>). */
   readonly list: string[] = [];
@@ -154,7 +154,7 @@ class SharedStrings {
     let i = this.index.get(k);
     if (i === undefined) {
       i = this.list.length;
-      this.list.push(runs ? runs.map((r) => `<r>${r.font ? runPropsXml(r.font) : ""}${tXml(r.text)}</r>`).join("") : tXml(s));
+      this.list.push(stringItem(s, runs));
       this.index.set(k, i);
     }
     return i;
@@ -164,6 +164,10 @@ class SharedStrings {
     return HEAD + `<sst xmlns="${NS_MAIN}" count="${this.count}" uniqueCount="${this.list.length}">${items}</sst>`;
   }
 }
+
+/** The inside of <si> or <is>: plain text, or rich text as runs. */
+const stringItem = (s: string, runs?: readonly TextRun[]) =>
+  runs ? runs.map((r) => `<r>${r.font ? runPropsXml(r.font) : ""}${tXml(r.text)}</r>`).join("") : tXml(s);
 
 const tXml = (s: string) => `<t${/^\s|\s$|\n/.test(s) ? ' xml:space="preserve"' : ""}>${escapeText(s)}</t>`;
 
@@ -187,7 +191,7 @@ const fmtNum = (n: number, what: string) => {
   return numStr(n);
 };
 
-function rowAttrs(info: RowInfo | undefined): string {
+export function rowAttrs(info: RowInfo | undefined): string {
   if (!info) return "";
   let a = "";
   if (info.height !== undefined) a += ` ht="${fmtNum(info.height, "row height")}" customHeight="1"`;
@@ -196,7 +200,7 @@ function rowAttrs(info: RowInfo | undefined): string {
   return a;
 }
 
-function outlineAttrs(info: RowInfo | ColumnInfo, what: string): string {
+export function outlineAttrs(info: RowInfo | ColumnInfo, what: string): string {
   let a = "";
   const l = info.outlineLevel;
   if (l !== undefined && l !== 0) {
@@ -216,8 +220,10 @@ function outlineDepth(ws: Worksheet): { row: number; col: number } {
 }
 
 /** <sheetFormatPr>: the source's, if any, with outline depths set from ours. */
-function sheetFormatPr(ws: Worksheet, src: XmlElement | undefined): XmlElement | undefined {
-  const { row, col } = outlineDepth(ws);
+function sheetFormatPr(ws: Worksheet, src: XmlElement | undefined, rowDepth?: number): XmlElement | undefined {
+  const depth = outlineDepth(ws);
+  const row = rowDepth ?? depth.row;
+  const col = depth.col;
   if (!src && !row && !col) return undefined;
   const attrs: Record<string, string> = { ...(src?.attrs ?? { defaultRowHeight: "15" }) };
   delete attrs.outlineLevelRow;
@@ -332,60 +338,74 @@ function validationXml(ws: Worksheet, v: DataValidation): string {
   return inner ? `<dataValidation${a}>${inner}</dataValidation>` : `<dataValidation${a}/>`;
 }
 
-function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean): SheetOut {
+/** <row> elements for the given cells (row-major) and for rows that have settings but no cells. */
+export function rowsXml(ws: Worksheet, cells: Cell[], rows: Iterable<[number, RowInfo]>, sst: SharedStrings | null, styles: StyleTable, date1904: boolean): string {
   const parts: string[] = [];
-  const links: string[] = [];
-  const hyperlinks: string[] = [];
-  const cells = ws.cells().filter((c) => !(c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined && c.styleName === undefined));
-  // Rows with settings but no cells still need a <row>.
-  const rowNums = [...new Set([...cells.map((c) => c.row), ...[...ws.rows].filter(([, r]) => rowAttrs(r)).map(([n]) => n)])].sort((a, b) => a - b);
+  cells = cells.filter((c) => !(c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined && c.styleName === undefined));
+  const rowInfo = new Map(rows);
+  const rowNums = [...new Set([...cells.map((c) => c.row), ...[...rowInfo].filter(([, r]) => rowAttrs(r)).map(([n]) => n)])].sort((a, b) => a - b);
   let ci = 0;
   for (const rn of rowNums) {
-    parts.push(`<row r="${rn}"${rowAttrs(ws.rows.get(rn))}>`);
+    parts.push(`<row r="${rn}"${rowAttrs(rowInfo.get(rn))}>`);
     for (; ci < cells.length && cells[ci].row === rn; ci++) parts.push(cellXml(ws, cells[ci], sst, styles, date1904));
     parts.push("</row>");
   }
-  for (const c of ws.cells()) {
-    if (c.hyperlink === undefined) continue;
-    let ref = c.address;
-    if (c.hyperlinkRange !== undefined) {
-      const r = decodeRange(c.hyperlinkRange);
-      if (r.top !== c.row || r.left !== c.col) throw new Error(`${ws.name}!${c.address}: hyperlinkRange ${c.hyperlinkRange} must start at this cell`);
-      ref = encodeRange(r);
-    }
-    let a = ` ref="${ref}"`;
-    if (c.hyperlink.startsWith("#")) a += ` location="${escapeAttr(c.hyperlink.slice(1))}"`;
-    else {
-      links.push(c.hyperlink);
-      a += ` r:id="rId${links.length}"`;
-    }
-    if (c.hyperlinkTooltip !== undefined) a += ` tooltip="${escapeAttr(c.hyperlinkTooltip)}"`;
-    hyperlinks.push(`<hyperlink${a}/>`);
+  return parts.join("");
+}
+
+/** A cell's <hyperlink>, or "" if it has none. External targets are added to links (rId = position + 1). */
+export function hyperlinkXml(ws: Worksheet, c: Cell, links: string[]): string {
+  if (c.hyperlink === undefined) return "";
+  let ref = c.address;
+  if (c.hyperlinkRange !== undefined) {
+    const r = decodeRange(c.hyperlinkRange);
+    if (r.top !== c.row || r.left !== c.col) throw new Error(`${ws.name}!${c.address}: hyperlinkRange ${c.hyperlinkRange} must start at this cell`);
+    ref = encodeRange(r);
   }
-  const notes = ws.cells().filter((c) => c.note !== undefined);
-  const src = sheetSources.get(ws);
+  let a = ` ref="${ref}"`;
+  if (c.hyperlink.startsWith("#")) a += ` location="${escapeAttr(c.hyperlink.slice(1))}"`;
+  else {
+    links.push(c.hyperlink);
+    a += ` r:id="rId${links.length}"`;
+  }
+  if (c.hyperlinkTooltip !== undefined) a += ` tooltip="${escapeAttr(c.hyperlinkTooltip)}"`;
+  return `<hyperlink${a}/>`;
+}
+
+/** Marks where <sheetData> goes in a sheet split around it. */
+export const SHEET_DATA = "\u0000";
+
+/**
+ * Everything in a worksheet part except its rows: the whole <worksheet> with SHEET_DATA where
+ * the <row> elements go. dimension is left out when undefined (a streamed sheet does not know it).
+ */
+export function sheetFrame(
+  ws: Worksheet,
+  o: { src?: SheetSource; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number },
+): { xml: string; kept?: RelMap } {
+  const { src } = o;
   const gen: Record<string, string> = {
-    dimension: `<dimension ref="${ws.dimension ?? "A1"}"/>`,
+    dimension: o.dimension ? `<dimension ref="${o.dimension}"/>` : "",
     sheetViews: sheetViewsXml(ws, src),
     sheetFormatPr: ((el) => (el ? serialize(el, src?.ns ?? new Map()) : ""))(
-      sheetFormatPr(ws, src?.carried.find((c) => c.el.name === "sheetFormatPr")?.el),
+      sheetFormatPr(ws, src?.carried.find((c) => c.el.name === "sheetFormatPr")?.el, o.rowDepth),
     ),
     cols: colsXml(ws),
-    sheetData: `<sheetData>${parts.join("")}</sheetData>`,
+    sheetData: `<sheetData>${SHEET_DATA}</sheetData>`,
     mergeCells: ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "",
     dataValidations: ws.validations.length
       ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
       : "",
-    hyperlinks: hyperlinks.length ? `<hyperlinks>${hyperlinks.join("")}</hyperlinks>` : "",
-    legacyDrawing: notes.length ? `<legacyDrawing r:id="rId${links.length + 2}"/>` : "",
+    hyperlinks: o.hyperlinks ? `<hyperlinks>${o.hyperlinks}</hyperlinks>` : "",
+    legacyDrawing: o.notes ? `<legacyDrawing r:id="rId${o.links + 2}"/>` : "",
   };
   let kept: RelMap | undefined;
   let keptXml = new Map<number, string>();
   if (src) {
-    kept = new RelMap(src.pkg, src.rels, links.length + (notes.length ? 2 : 0) + 1);
+    kept = new RelMap(src.pkg, src.rels, o.links + (o.notes ? 2 : 0) + 1);
     // The source's VML drawing holds its note boxes; we draw ours. Without notes it may hold form controls: keep it.
     const carried = src.carried.filter(
-      (c) => c.el.name !== "sheetFormatPr" && !(c.el.name === "legacyDrawing" && (notes.length || src.hadNotes)),
+      (c) => c.el.name !== "sheetFormatPr" && !(c.el.name === "legacyDrawing" && (o.notes || src.hadNotes)),
     );
     keptXml = carriedXml(carried, src.ns, kept.map);
   }
@@ -394,10 +414,20 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
     `<worksheet xmlns="${NS_MAIN}" xmlns:r="${NS_R}"${src ? rootAttrs(src.root) : ""}>` +
     inOrder(SHEET_ORDER, gen, keptXml) +
     `</worksheet>`;
-  return { xml, links, notes, kept };
+  return { xml, kept };
 }
 
-function commentsXml(ws: Worksheet, notes: Cell[]): string {
+function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean): SheetOut {
+  const all = ws.cells();
+  const links: string[] = [];
+  const hyperlinks = all.map((c) => hyperlinkXml(ws, c, links)).join("");
+  const notes = all.filter((c) => c.note !== undefined);
+  const { xml, kept } = sheetFrame(ws, { src: sheetSources.get(ws), dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0 });
+  // A function replacement, so "$" in the rows is not read as a pattern.
+  return { xml: xml.replace(SHEET_DATA, () => rowsXml(ws, all, ws.rows, sst, styles, date1904)), links, notes, kept };
+}
+
+export function commentsXml(ws: Worksheet, notes: Cell[]): string {
   const authors: string[] = [];
   const items = notes.map((c) => {
     const n = c.note!;
@@ -420,7 +450,7 @@ function commentsXml(ws: Worksheet, notes: Cell[]): string {
  * The VML drawing Excel needs to show note boxes. Each sheet gets its own block of shape ids
  * (1024 per block, block n+1 for sheet n) so ids never clash across sheets.
  */
-function notesVml(sheetIndex: number, notes: Cell[]): string {
+export function notesVml(sheetIndex: number, notes: Cell[]): string {
   const block = sheetIndex + 1;
   const shapes = notes.map((c, j) => {
     const r0 = c.row - 1, c0 = c.col - 1;
@@ -459,7 +489,8 @@ function richRuns(c: Cell, defaultFont: Font): TextRun[] | undefined {
   return runs.map((r) => (r.font ? { text: r.text, font: { ...cellFont, ...r.font } } : { text: r.text }));
 }
 
-function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable, date1904: boolean): string {
+/** A <c>; strings go to sst, or inline (t="inlineStr") when sst is null. */
+function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings | null, styles: StyleTable, date1904: boolean): string {
   let fmt = c.numFmt;
   const v = c.value;
   if (v instanceof Date && fmt === undefined) {
@@ -477,7 +508,9 @@ function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable,
   if (typeof v === "string") {
     if (v.length > 32767) throw new Error(`${ws.name}!${r}: text longer than 32767 characters`);
     if (f) return `<c r="${r}"${sAttr} t="str">${f}<v>${escapeText(v)}</v></c>`;
-    return `<c r="${r}"${sAttr} t="s"><v>${sst.id(v, richRuns(c, styles.defaultFont))}</v></c>`;
+    const runs = richRuns(c, styles.defaultFont);
+    if (!sst) return `<c r="${r}"${sAttr} t="inlineStr"><is>${stringItem(v, runs)}</is></c>`;
+    return `<c r="${r}"${sAttr} t="s"><v>${sst.id(v, runs)}</v></c>`;
   }
   if (typeof v === "boolean") return `<c r="${r}"${sAttr} t="b">${f}<v>${v ? 1 : 0}</v></c>`;
   if (v instanceof Date) {
@@ -519,11 +552,15 @@ const CT = "application/vnd.openxmlformats-officedocument";
 /** Workbook relationships nothing in workbook.xml points at but that still belong to the file. */
 const KEEP_BOOK_RELS = new Set(["theme", "connections", "customXml"]);
 
-export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
+export function checkSheets(wb: Workbook) {
   if (wb.sheets.length === 0) throw new Error("a workbook needs at least one sheet");
   if (wb.sheets.every((ws) => ws.state)) throw new Error("a workbook needs at least one visible sheet");
   for (const ws of wb.sheets)
     if (ws.state !== undefined && ws.state !== "hidden" && ws.state !== "veryHidden") throw new Error(`${ws.name}: bad state "${ws.state}"`);
+}
+
+export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
+  checkSheets(wb);
   const book = bookSources.get(wb);
   const sst = new SharedStrings();
   const styles = new StyleTable(wb.defaultFont ?? DEFAULT_FONT, book?.styles, wb.cellStyles);
@@ -588,15 +625,64 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   const wbRelsKept = wbKept ? copier.relsXml("xl/workbook.xml", wbKept) : [];
   const rootRelsKept = rootKept ? copier.relsXml("", rootKept) : [];
 
+  files.push(
+    ...bookFiles(wb, {
+      book,
+      sst: sst.list.length > 0,
+      noteSheets,
+      chartsheets: (i) => chartsheets.has(i),
+      chartPath: (i) => chartPaths.get(i),
+      contentTypes: (defaults) => copier.contentTypes(defaults),
+      keptBook,
+      wbRelsKept,
+      rootRelsKept,
+      rootKept: rootKept?.used.length ?? 0,
+      hasCore,
+    }),
+  );
+  files.push(...sheetFiles);
+  files.push(["xl/styles.xml", styles.toXml()]);
+  if (sst.list.length) files.push(["xl/sharedStrings.xml", sst.toXml()]);
+  const entries: ZipEntry[] = files.map(([name, xml]) => ({ name, data: enc.encode(xml) }));
+  for (const [name, p] of copier.parts) entries.push({ name, data: p.data });
+  return writeZip(entries);
+}
+
+export interface BookParts {
+  book?: BookSource;
+  sst: boolean;
+  /** 1-based numbers of the sheets that have notes. */
+  noteSheets: number[];
+  chartsheets?: (i: number) => boolean;
+  chartPath?: (i: number) => string | undefined;
+  /** Content types of copied parts; may add Default entries. */
+  contentTypes?: (defaults: Map<string, string>) => string;
+  keptBook?: Map<number, string>;
+  wbRelsKept?: string[];
+  rootRelsKept?: string[];
+  rootKept?: number;
+  hasCore?: boolean;
+}
+
+/** The package and workbook parts around the sheets: content types, relationships, workbook.xml, doc properties. */
+export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
+  const { book, sst, noteSheets } = o;
+  const isChart = o.chartsheets ?? (() => false);
+  const keptBook = o.keptBook ?? new Map<number, string>();
+  const wbRelsKept = o.wbRelsKept ?? [];
+  const rootRelsKept = o.rootRelsKept ?? [];
+  const hasCore = o.hasCore ?? false;
+  const n = wb.sheets.length;
+  const files: [string, string][] = [];
   const defaults = new Map([
     ["rels", "application/vnd.openxmlformats-package.relationships+xml"],
     ["xml", "application/xml"],
   ]);
   if (noteSheets.length) defaults.set("vml", `${CT}.vmlDrawing`);
   const sheetOverrides = wb.sheets
-    .map((_, i) => (chartPaths.has(i) || chartsheets.has(i) ? "" : `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}.spreadsheetml.worksheet+xml"/>`))
+    .map((_, i) => (isChart(i) ? "" : `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}.spreadsheetml.worksheet+xml"/>`))
     .join("");
-  const copiedTypes = copier.contentTypes(defaults);
+  const copiedTypes = o.contentTypes?.(defaults) ?? "";
   const ct =
     HEAD +
     `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
@@ -605,7 +691,7 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     sheetOverrides +
     noteSheets.map((k) => `<Override PartName="/xl/comments${k}.xml" ContentType="${CT}.spreadsheetml.comments+xml"/>`).join("") +
     `<Override PartName="/xl/styles.xml" ContentType="${CT}.spreadsheetml.styles+xml"/>` +
-    (sst.list.length ? `<Override PartName="/xl/sharedStrings.xml" ContentType="${CT}.spreadsheetml.sharedStrings+xml"/>` : "") +
+    (sst ? `<Override PartName="/xl/sharedStrings.xml" ContentType="${CT}.spreadsheetml.sharedStrings+xml"/>` : "") +
     (hasCore ? "" : `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>`) +
     `<Override PartName="/docProps/app.xml" ContentType="${CT}.extended-properties+xml"/>` +
     copiedTypes.replace(/<Default [^>]*>/g, "") +
@@ -616,7 +702,7 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     relsXml([
       `<Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/>`,
       `<Relationship Id="rId2" Type="${REL}/extended-properties" Target="docProps/app.xml"/>`,
-      ...(hasCore ? [] : [`<Relationship Id="rId${3 + (rootKept?.used.length ?? 0)}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>`]),
+      ...(hasCore ? [] : [`<Relationship Id="rId${3 + (o.rootKept ?? 0)}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>`]),
       ...rootRelsKept,
     ]),
   ]);
@@ -651,24 +737,19 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     "xl/_rels/workbook.xml.rels",
     relsXml([
       ...wb.sheets.map((_, i) =>
-        chartsheets.has(i)
-          ? `<Relationship Id="rId${i + 1}" Type="${REL}/chartsheet" Target="${escapeAttr(relative("xl/workbook.xml", chartPaths.get(i) ?? "chartsheets/missing.xml"))}"/>`
+        isChart(i)
+          ? `<Relationship Id="rId${i + 1}" Type="${REL}/chartsheet" Target="${escapeAttr(relative("xl/workbook.xml", o.chartPath?.(i) ?? "chartsheets/missing.xml"))}"/>`
           : `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`,
       ),
       `<Relationship Id="rId${n + 1}" Type="${REL}/styles" Target="styles.xml"/>`,
-      ...(sst.list.length ? [`<Relationship Id="rId${n + 2}" Type="${REL}/sharedStrings" Target="sharedStrings.xml"/>`] : []),
+      ...(sst ? [`<Relationship Id="rId${n + 2}" Type="${REL}/sharedStrings" Target="sharedStrings.xml"/>`] : []),
       ...wbRelsKept,
     ]),
   ]);
-  files.push(...sheetFiles);
-  files.push(["xl/styles.xml", styles.toXml()]);
-  if (sst.list.length) files.push(["xl/sharedStrings.xml", sst.toXml()]);
-  const entries: ZipEntry[] = files.map(([name, xml]) => ({ name, data: enc.encode(xml) }));
-  for (const [name, p] of copier.parts) entries.push({ name, data: p.data });
-  return writeZip(entries);
+  return files;
 }
 
-const relsXml = (items: string[]) => HEAD + `<Relationships xmlns="${NS_PKG_REL}">${items.join("")}</Relationships>`;
+export const relsXml = (items: string[]) => HEAD + `<Relationships xmlns="${NS_PKG_REL}">${items.join("")}</Relationships>`;
 
 /** Sheet indexes in the source's workbook view must still point at a sheet. */
 function fixBookViews(el: XmlElement, n: number): XmlElement {
