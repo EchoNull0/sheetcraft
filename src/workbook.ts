@@ -1,5 +1,6 @@
 import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
-import type { Font, Style } from "./styles.js";
+import type { Color, Font, Style } from "./styles.js";
+import { palettes, resolveColor } from "./color.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -313,6 +314,15 @@ export class Workbook {
    * Calibri 11. When writing, a style's font is filled in from this one.
    */
   defaultFont?: Font;
+
+  /**
+   * The RGB Excel shows for a color, as ARGB ("FFD9E1F2"): theme colors are looked up in this
+   * file's theme (Office's default theme for a new workbook), indexed colors in its palette, and
+   * the tint is applied. Undefined for automatic and system colors, which depend on where they are used.
+   */
+  resolveColor(color: Color | undefined): string | undefined {
+    return resolveColor(color, palettes.get(this));
+  }
 
   addSheet(name?: string): Worksheet {
     const n = name ?? `Sheet${this.sheets.length + 1}`;

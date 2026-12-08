@@ -35,7 +35,7 @@ ws.cell("A1").style = {
 };
 ```
 
-Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. A font you set is filled in from the workbook's default font (`wb.defaultFont`, Calibri 11 unless the file says otherwise), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
+Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. `wb.resolveColor(color)` gives the RGB Excel shows for any of them (`"FFD9E1F2"` for `{ theme: 4, tint: 0.8 }`), using the file's theme and palette, or Office's defaults for a new workbook. A font you set is filled in from the workbook's default font (`wb.defaultFont`, Calibri 11 unless the file says otherwise), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
 
 ### Layout
 

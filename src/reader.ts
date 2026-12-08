@@ -4,6 +4,7 @@ import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { readStyleSheet, type Style } from "./styles.js";
 import { decodeAddress, decodeRange, encodeRange } from "./address.js";
 import { readZip } from "./zip.js";
+import { palettes, readIndexedColors, readThemeColors, type Palette } from "./color.js";
 import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Rel } from "./carry.js";
 
 const dec = new TextDecoder();
@@ -45,13 +46,19 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   let xfStyle: (Style | undefined)[] = [];
   const xfDate: boolean[] = [];
   const stylesPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "styles")?.target;
+  const palette: Palette = {};
   if (stylesPath && files.has(stylesPath)) {
-    const sheet = readStyleSheet(parseXml(dec.decode(files.get(stylesPath)!)), BUILTIN_NUMFMTS);
+    const stylesXml = parseXml(dec.decode(files.get(stylesPath)!));
+    palette.indexed = readIndexedColors(stylesXml);
+    const sheet = readStyleSheet(stylesXml, BUILTIN_NUMFMTS);
     xfFmt = sheet.xfFmt;
     xfStyle = sheet.xfStyle;
     sheet.xfFmt.forEach((code, i) => xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
     if (sheet.defaultFont) wb.defaultFont = sheet.defaultFont;
   }
+  const themePath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "theme")?.target;
+  if (themePath && files.has(themePath)) palette.theme = readThemeColors(parseXml(dec.decode(files.get(themePath)!)));
+  palettes.set(wb, palette);
   captureBook(wb, pkg, wbPath, wbXml, wbRels, rootRels, stylesPath);
 
   const sheetsEl = kid(wbXml, "sheets");
