@@ -119,7 +119,8 @@ if (PY) {
     ["Data chart", info.worksheets.Data?.charts.length === 1],
     ["Data picture", info.worksheets.Data?.images.length === 1],
     ["Other chart", info.worksheets.Other?.charts.length === 1],
-    ["chartsheet chart", info.chartsheets[0]?.charts.length === 1],
+    // LibreOffice saves a chartsheet as a worksheet holding the chart.
+    ["chartsheet chart", (info.chartsheets[0]?.charts ?? info.worksheets.ChartSheet?.charts)?.length === 1],
     ["B2 edited", loBack.sheet("Data")?.get("B2") === 999],
     ["Hidden still hidden", loBack.sheet("Hidden")?.state === "hidden"],
   ];
