@@ -102,6 +102,25 @@ export interface Style {
   protection?: Protection;
 }
 
+/**
+ * A named cell style ("Good", "Heading 1", "Currency", or one the user made), as listed in
+ * Excel's Cell Styles gallery. Normal is not listed here: it is the workbook's default.
+ */
+export interface NamedStyle {
+  name: string;
+  style?: Style;
+  /** Number format code; undefined means General. */
+  numFmt?: string;
+  /** Set for Excel's built-in styles (Good = 26, Heading 1 = 16, …); undefined for custom ones. */
+  builtinId?: number;
+  /** For the built-in RowLevel_n / ColLevel_n styles (builtinId 1 and 2): n - 1. */
+  level?: number;
+  /** A built-in style the user changed. */
+  customBuiltin?: boolean;
+  /** Not shown in the gallery. */
+  hidden?: boolean;
+}
+
 // ---------- reading ----------
 
 const bool = (v: string | undefined) => (v === undefined ? undefined : v === "1" || v === "true");
@@ -214,8 +233,11 @@ export interface StyleSheet {
   xfStyle: (Style | undefined)[];
   xfFmt: (string | undefined)[];
   xfFmtId: number[];
+  /** Per cellXfs index, the name of the cell style it is based on; undefined for Normal. */
+  xfStyleName: (string | undefined)[];
   /** Font 0, the workbook's default font. */
   defaultFont?: Font;
+  namedStyles: NamedStyle[];
 }
 
 export function readStyleSheet(st: XmlElement, builtin: Record<number, string>): StyleSheet {
@@ -225,15 +247,13 @@ export function readStyleSheet(st: XmlElement, builtin: Record<number, string>):
   const fonts = kids(kid(st, "fonts") ?? st, "font").map(readFont);
   const fills = kids(kid(st, "fills") ?? st, "fill").map(readFill);
   const borders = kids(kid(st, "borders") ?? st, "border").map(readBorder);
-  const out: StyleSheet = { xfStyle: [], xfFmt: [], xfFmtId: [] };
+  const out: StyleSheet = { xfStyle: [], xfFmt: [], xfFmtId: [], xfStyleName: [], namedStyles: [] };
   if (fonts[0]?.name !== undefined && fonts[0].size !== undefined) out.defaultFont = deepFreeze(fonts[0]);
   const defaultFont = JSON.stringify(fonts[0] ?? {});
-  const cellXfs = kid(st, "cellXfs");
-  for (const xf of cellXfs ? kids(cellXfs, "xf") : []) {
+
+  const readXf = (xf: XmlElement) => {
     const id = Number(xf.attrs.numFmtId ?? 0);
     const code = custom.get(id) ?? builtin[id];
-    out.xfFmtId.push(id);
-    out.xfFmt.push(code === "General" ? undefined : code);
     const s: Style = {};
     const fontId = Number(xf.attrs.fontId ?? 0);
     // Font 0 is the workbook default; report it only when the xf points elsewhere and differs.
@@ -247,7 +267,39 @@ export function readStyleSheet(st: XmlElement, builtin: Record<number, string>):
     if (al) s.alignment = al;
     const pr = readProtection(kid(xf, "protection"));
     if (pr) s.protection = pr;
-    out.xfStyle.push(Object.keys(s).length ? deepFreeze(s) : undefined);
+    return { id, code: code === "General" ? undefined : code, style: Object.keys(s).length ? deepFreeze(s) : undefined };
+  };
+
+  // Named styles: <cellStyles> names entries of <cellStyleXfs>. Normal (builtinId 0) is the default, not listed.
+  const styleXfs = kids(kid(st, "cellStyleXfs") ?? st, "xf");
+  const nameOf = new Map<number, string>();
+  const seen = new Set<string>();
+  for (const cs of kids(kid(st, "cellStyles") ?? st, "cellStyle")) {
+    const name = cs.attrs.name;
+    const xfId = Number(cs.attrs.xfId ?? -1);
+    const xf = styleXfs[xfId];
+    if (name === undefined || !xf || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    if (cs.attrs.builtinId === "0" || name.toLowerCase() === "normal") continue;
+    if (!nameOf.has(xfId)) nameOf.set(xfId, name);
+    const { code, style } = readXf(xf);
+    const ns: NamedStyle = { name };
+    if (style) ns.style = style;
+    if (code !== undefined) ns.numFmt = code;
+    if (cs.attrs.builtinId !== undefined) ns.builtinId = Number(cs.attrs.builtinId);
+    if (cs.attrs.iLevel !== undefined) ns.level = Number(cs.attrs.iLevel);
+    if (bool(cs.attrs.customBuiltin)) ns.customBuiltin = true;
+    if (bool(cs.attrs.hidden)) ns.hidden = true;
+    out.namedStyles.push(ns);
+  }
+
+  const cellXfs = kid(st, "cellXfs");
+  for (const xf of cellXfs ? kids(cellXfs, "xf") : []) {
+    const { id, code, style } = readXf(xf);
+    out.xfFmtId.push(id);
+    out.xfFmt.push(code);
+    out.xfStyle.push(style);
+    out.xfStyleName.push(nameOf.get(Number(xf.attrs.xfId ?? 0)));
   }
   return out;
 }

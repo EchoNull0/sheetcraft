@@ -44,6 +44,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   // styles: xf index → number format code and style
   let xfFmt: (string | undefined)[] = [];
   let xfStyle: (Style | undefined)[] = [];
+  let xfStyleName: (string | undefined)[] = [];
   const xfDate: boolean[] = [];
   const stylesPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "styles")?.target;
   const palette: Palette = {};
@@ -53,6 +54,8 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     const sheet = readStyleSheet(stylesXml, BUILTIN_NUMFMTS);
     xfFmt = sheet.xfFmt;
     xfStyle = sheet.xfStyle;
+    xfStyleName = sheet.xfStyleName;
+    wb.cellStyles.push(...sheet.namedStyles);
     sheet.xfFmt.forEach((code, i) => xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
     if (sheet.defaultFont) wb.defaultFont = sheet.defaultFont;
   }
@@ -115,13 +118,15 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         }
         const fmt = xfFmt[s];
         const style = xfStyle[s];
+        const styleName = xfStyleName[s];
         const formula = fEl && text(fEl) !== "" ? text(fEl) : undefined;
-        if (value === null && formula === undefined && fmt === undefined && style === undefined) continue;
+        if (value === null && formula === undefined && fmt === undefined && style === undefined && styleName === undefined) continue;
         const cell = ws.cell(rowNum, colNum);
         cell.value = value;
         if (formula !== undefined) cell.formula = formula;
         if (fmt !== undefined) cell.numFmt = fmt;
         if (style !== undefined) cell.style = style;
+        if (styleName !== undefined) cell.styleName = styleName;
       }
     }
     readNotes(files, rels, ws);

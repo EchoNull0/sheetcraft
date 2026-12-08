@@ -19,6 +19,9 @@ ws.cell("C4").formula = "B2*3";
 ws.cell("A1").style = { font: { bold: true, color: { rgb: "FFFF0000" } }, fill: { type: "pattern", pattern: "solid", fgColor: { rgb: "FFFFFF00" } } };
 ws.cell("B1").style = { border: { bottom: { style: "thick" } }, alignment: { horizontal: "center", wrapText: true } };
 ws.cell("C1").style = { font: { italic: true, size: 16, name: "Arial" } };
+// a named cell style (font only, so the CSV is unchanged)
+wb.cellStyles.push({ name: "Checked", style: { font: { bold: true, italic: true } } });
+wb.applyCellStyle(ws.cell("A3"), "Checked");
 // layout
 ws.set("A6", "merged");
 ws.merge("A6:B6");
@@ -72,6 +75,8 @@ const checks = [
   ["B1 centered", st("B1").alignment?.horizontal === "center"],
   ["B1 wrapped", st("B1").alignment?.wrapText === true],
   ["C1 italic Arial 16", st("C1").font?.italic === true && st("C1").font?.name === "Arial" && st("C1").font?.size === 16],
+  ["A3 named style Checked", back.getCell("A3")?.styleName === "Checked" && wbBack.cellStyle("Checked")?.style?.font?.bold === true],
+  ["A3 bold italic", st("A3").font?.bold === true && st("A3").font?.italic === true],
   ["B4 percent format kept", back.getCell("B4")?.numFmt === "0.00%"],
   ["A6:B6 merged", back.merges.includes("A6:B6")],
   ["D width about 25", Math.abs((back.columns.get(4)?.width ?? 0) - 25) < 1],
@@ -94,7 +99,7 @@ for (const [name, pass] of checks) {
 }
 if (!ok) {
   console.error("styles:", JSON.stringify(back.cells().slice(0, 3).map((c) => [c.address, c.style])));
-  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
+  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
   process.exit(1);
 }
 console.log("LibreOffice read the file as expected");

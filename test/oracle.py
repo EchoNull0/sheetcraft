@@ -16,7 +16,7 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.comments import Comment
 from openpyxl.utils import get_column_letter
-from openpyxl.styles import Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
+from openpyxl.styles import NamedStyle, Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
 
 
 def enc(v):
@@ -249,6 +249,8 @@ def dump(path):
             item = {"ref": c.coordinate, "fmt": c.number_format}
             if style:
                 item["style"] = style
+            if c.style != "Normal":
+                item["styleName"] = c.style
             if c.data_type == "f":
                 item["formula"] = str(v)[1:]
             elif c.data_type == "e":
@@ -260,6 +262,11 @@ def dump(path):
         sheet.update(layout_out(ws))
         out["sheets"].append(sheet)
     out["names"] = names_out(wb)
+    out["namedStyles"] = [
+        drop_none({"name": ns.name, "builtinId": ns.builtinId, "fmt": ns.number_format, "hidden": ns.hidden or None,
+                   "bold": ns.font.b or None, "fill": ns.fill.fgColor.rgb if ns.fill.patternType == "solid" else None})
+        for ns in wb._named_styles if ns.name != "Normal"
+    ]
     print(json.dumps(out, ensure_ascii=False))
 
 
@@ -269,6 +276,12 @@ def make(spec_path, out):
     wb.remove(wb.active)
     if spec.get("date1904"):
         wb.epoch = openpyxl.utils.datetime.CALENDAR_MAC_1904
+    for n in spec.get("namedStyles", []):
+        ns = NamedStyle(name=n["name"])
+        style_in(ns, n.get("style", {}))
+        if "fmt" in n:
+            ns.number_format = n["fmt"]
+        wb.add_named_style(ns)
     for sh in spec["sheets"]:
         ws = wb.create_sheet(sh["name"])
         for c in sh["cells"]:
@@ -283,6 +296,8 @@ def make(spec_path, out):
                 cell.data_type = "e"
             elif "value" in c:
                 cell.value = c["value"]
+            if "styleName" in c:
+                cell.style = c["styleName"]  # resets the cell's formatting to the named style's
             if "style" in c:
                 style_in(cell, c["style"])
             if "fmt" in c:

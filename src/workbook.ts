@@ -1,5 +1,5 @@
 import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
-import type { Color, Font, Style } from "./styles.js";
+import type { Color, Font, NamedStyle, Style } from "./styles.js";
 import { palettes, resolveColor } from "./color.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
@@ -24,6 +24,12 @@ export class Cell {
    * `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
    */
   style?: Style;
+  /**
+   * The named cell style the cell is based on ("Good", "Heading 1", …; one of `wb.cellStyles`).
+   * Undefined means Normal. Setting it does not change how the cell looks, `style` and `numFmt` do;
+   * `wb.applyCellStyle` sets all three.
+   */
+  styleName?: string;
   /** Link target: a URL ("https://…", "mailto:…") or a place in the workbook starting with "#" ("#Sheet2!A1"). */
   hyperlink?: string;
   /** Text shown when hovering over the link. */
@@ -314,6 +320,33 @@ export class Workbook {
    * Calibri 11. When writing, a style's font is filled in from this one.
    */
   defaultFont?: Font;
+  /**
+   * Named cell styles (Excel's Cell Styles gallery), without Normal. Read from the file; a cell's
+   * `styleName` must be one of these when writing. Names are case-insensitive, as in Excel.
+   */
+  readonly cellStyles: NamedStyle[] = [];
+
+  /** Find a named cell style, case-insensitive. */
+  cellStyle(name: string): NamedStyle | undefined {
+    const lower = name.toLowerCase();
+    return this.cellStyles.find((s) => s.name.toLowerCase() === lower);
+  }
+
+  /**
+   * Give a cell a named style: its name, formatting and number format. "Normal" clears all three.
+   * Later changes to the named style do not reach cells it was applied to, as with Excel's own files.
+   */
+  applyCellStyle(cell: Cell, name: string): void {
+    if (name.toLowerCase() === "normal") {
+      cell.styleName = cell.style = cell.numFmt = undefined;
+      return;
+    }
+    const ns = this.cellStyle(name);
+    if (!ns) throw new Error(`no cell style named "${name}"`);
+    cell.styleName = ns.name;
+    cell.style = ns.style;
+    cell.numFmt = ns.numFmt;
+  }
 
   /**
    * The RGB Excel shows for a color, as ARGB ("FFD9E1F2"): theme colors are looked up in this

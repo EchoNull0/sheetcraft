@@ -3,7 +3,7 @@ import { decodeRange, encodeAddress, encodeRange } from "./address.js";
 import { escapeAttr, escapeText, kids, type XmlElement } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
-import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, type Font, type Style } from "./styles.js";
+import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, type Font, type NamedStyle, type Style } from "./styles.js";
 import {
   BOOK_ORDER, PartCopier, RelMap, SHEET_ORDER, STYLE_ORDER, bookSources, carriedXml, escA, nsOf, relType, relative, rootAttrs, serialize, sheetSources,
   type Carried, type SheetSource,
@@ -47,12 +47,31 @@ class StyleTable {
   /** custom numFmt code → id (≥164) */
   readonly custom = new Map<string, number>();
   readonly fonts: Pool;
+  /** Named style name (lower case) → its index in cellStyleXfs; Normal is 0. */
+  private readonly named = new Map<string, number>();
+  private readonly styleXfs: string[] = [`<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>`];
+  private readonly styleEntries: string[] = [`<cellStyle name="Normal" xfId="0" builtinId="0"/>`];
   constructor(
     private readonly defaultFont: Font,
     /** styles.xml of the file this workbook was read from: its conditional formats, table styles, … are kept. */
     private readonly source?: { root: XmlElement; parts: Carried[] },
+    namedStyles: readonly NamedStyle[] = [],
   ) {
     this.fonts = new Pool([fontXml(defaultFont)]);
+    for (const ns of namedStyles) {
+      const lower = typeof ns.name === "string" ? ns.name.toLowerCase() : "";
+      if (!lower || ns.name.length > 255) throw new Error(`bad cell style name: "${ns.name}"`);
+      if (lower === "normal" || this.named.has(lower)) throw new Error(`duplicate cell style name: "${ns.name}"`);
+      const i = this.styleXfs.length;
+      this.named.set(lower, i);
+      this.styleXfs.push(this.xfXml(ns.numFmt, ns.style, undefined));
+      let a = ` name="${escapeAttr(ns.name)}" xfId="${i}"`;
+      if (ns.builtinId !== undefined) a += ` builtinId="${intAttr(ns.builtinId, "cell style builtinId")}"`;
+      if (ns.level !== undefined) a += ` iLevel="${intAttr(ns.level, "cell style level")}"`;
+      if (ns.hidden) a += ` hidden="1"`;
+      if (ns.customBuiltin) a += ` customBuiltin="1"`;
+      this.styleEntries.push(`<cellStyle${a}/>`);
+    }
   }
   readonly fills = new Pool([fillXml({ type: "pattern", pattern: "none" }), fillXml({ type: "pattern", pattern: "gray125" })]);
   readonly borders = new Pool([borderXml({})]);
@@ -72,20 +91,35 @@ class StyleTable {
     return id;
   }
 
-  xfFor(code: string | undefined, style: Style | undefined): number {
+  xfFor(code: string | undefined, style: Style | undefined, styleName?: string): number {
+    let xfId = 0;
+    if (styleName !== undefined && styleName.toLowerCase() !== "normal") {
+      const i = this.named.get(styleName.toLowerCase());
+      if (i === undefined) throw new Error(`no cell style named "${styleName}" in wb.cellStyles`);
+      xfId = i;
+    }
+    return this.xfs.id(this.xfXml(code, style, xfId));
+  }
+
+  /** An <xf>: in cellXfs with the named style it is based on, in cellStyleXfs without. */
+  private xfXml(code: string | undefined, style: Style | undefined, xfId: number | undefined): string {
     const nf = this.numFmtId(code);
     const font = style?.font ? this.fonts.id(fontXml({ ...this.defaultFont, ...style.font })) : 0;
     const fill = style?.fill ? this.fills.id(fillXml(style.fill)) : 0;
     const border = style?.border ? this.borders.id(borderXml(style.border)) : 0;
     const inner = alignmentXml(style?.alignment) + protectionXml(style?.protection);
-    let a = ` numFmtId="${nf}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"`;
-    if (nf) a += ` applyNumberFormat="1"`;
-    if (font) a += ` applyFont="1"`;
-    if (fill) a += ` applyFill="1"`;
-    if (border) a += ` applyBorder="1"`;
-    if (inner.includes("<alignment")) a += ` applyAlignment="1"`;
-    if (inner.includes("<protection")) a += ` applyProtection="1"`;
-    return this.xfs.id(inner ? `<xf${a}>${inner}</xf>` : `<xf${a}/>`);
+    let a = ` numFmtId="${nf}" fontId="${font}" fillId="${fill}" borderId="${border}"`;
+    if (xfId !== undefined) {
+      // cellXfs: apply* says the cell's own formatting overrides the named style's.
+      a += ` xfId="${xfId}"`;
+      if (nf || xfId) a += ` applyNumberFormat="1"`;
+      if (font || xfId) a += ` applyFont="1"`;
+      if (fill || xfId) a += ` applyFill="1"`;
+      if (border || xfId) a += ` applyBorder="1"`;
+      if (inner.includes("<alignment")) a += ` applyAlignment="1"`;
+      if (inner.includes("<protection")) a += ` applyProtection="1"`;
+    }
+    return inner ? `<xf${a}>${inner}</xf>` : `<xf${a}/>`;
   }
 
   toXml(): string {
@@ -98,9 +132,9 @@ class StyleTable {
       fonts: list("fonts", this.fonts),
       fills: list("fills", this.fills),
       borders: list("borders", this.borders),
-      cellStyleXfs: `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`,
+      cellStyleXfs: `<cellStyleXfs count="${this.styleXfs.length}">${this.styleXfs.join("")}</cellStyleXfs>`,
       cellXfs: list("cellXfs", this.xfs),
-      cellStyles: `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>`,
+      cellStyles: `<cellStyles count="${this.styleEntries.length}">${this.styleEntries.join("")}</cellStyles>`,
     };
     const src = this.source;
     const kept = src ? carriedXml(src.parts, nsOf(src.root)) : new Map<number, string>();
@@ -139,6 +173,11 @@ interface SheetOut {
   /** Cells with notes; their comments part and VML drawing follow the links in the .rels. */
   notes: Cell[];
 }
+
+const intAttr = (n: number, what: string) => {
+  if (!Number.isInteger(n) || n < 0) throw new Error(`bad ${what}: ${n}`);
+  return String(n);
+};
 
 const fmtNum = (n: number, what: string) => {
   if (!Number.isFinite(n) || n < 0) throw new Error(`bad ${what}: ${n}`);
@@ -294,7 +333,7 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   const parts: string[] = [];
   const links: string[] = [];
   const hyperlinks: string[] = [];
-  const cells = ws.cells().filter((c) => !(c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined));
+  const cells = ws.cells().filter((c) => !(c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined && c.styleName === undefined));
   // Rows with settings but no cells still need a <row>.
   const rowNums = [...new Set([...cells.map((c) => c.row), ...[...ws.rows].filter(([, r]) => rowAttrs(r)).map(([n]) => n)])].sort((a, b) => a - b);
   let ci = 0;
@@ -411,7 +450,7 @@ function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable,
   if (v instanceof Date && fmt === undefined) {
     fmt = v.getTime() % 86400000 === 0 ? DATE_FMT : DATETIME_FMT;
   }
-  const s = styles.xfFor(fmt, c.style);
+  const s = styles.xfFor(fmt, c.style, c.styleName);
   const sAttr = s ? ` s="${s}"` : "";
   const f = c.formula !== undefined ? `<f>${escapeText(c.formula)}</f>` : "";
   const r = c.address;
@@ -472,7 +511,7 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     if (ws.state !== undefined && ws.state !== "hidden" && ws.state !== "veryHidden") throw new Error(`${ws.name}: bad state "${ws.state}"`);
   const book = bookSources.get(wb);
   const sst = new SharedStrings();
-  const styles = new StyleTable(wb.defaultFont ?? DEFAULT_FONT, book?.styles);
+  const styles = new StyleTable(wb.defaultFont ?? DEFAULT_FONT, book?.styles, wb.cellStyles);
   const enc = new TextEncoder();
   const files: [string, string][] = [];
   const sheetFiles: [string, string][] = [];

@@ -37,6 +37,8 @@ ws.cell("A1").style = {
 
 Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. `wb.resolveColor(color)` gives the RGB Excel shows for any of them (`"FFD9E1F2"` for `{ theme: 4, tint: 0.8 }`), using the file's theme and palette, or Office's defaults for a new workbook. A font you set is filled in from the workbook's default font (`wb.defaultFont`, Calibri 11 unless the file says otherwise), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
 
+Named cell styles (Excel's Cell Styles gallery: "Good", "Heading 1", your own) are in `wb.cellStyles`, and `cell.styleName` says which one a cell is based on. `wb.applyCellStyle(cell, "Good")` sets the name, the style and the number format together; setting `styleName` alone only records the name, since `style` and `numFmt` are what the cell shows. To add one: `wb.cellStyles.push({ name: "Total", style: { font: { bold: true } }, numFmt: "#,##0" })`.
+
 ### Layout
 
 ```ts
@@ -73,7 +75,7 @@ Formulas are written without "=". Writing checks the rule and throws on a bad ra
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
-Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
+Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles.
 
 Layout: merged cells, column widths and hidden columns, row heights and hidden rows, row and column groups (`outlineLevel`, `collapsed`), frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
 
@@ -83,7 +85,7 @@ Data validation: lists, whole and decimal numbers, dates, times, text length, cu
 
 Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, conditional formatting, autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
-Not kept yet: rich text in cells, threaded comments, form controls on a sheet that also has notes, named cell styles.
+Not kept yet: rich text in cells, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
 Planned: streaming for large files and an exceljs-compatible layer.
 
