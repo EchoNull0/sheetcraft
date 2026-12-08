@@ -558,3 +558,177 @@ test("autoFilter: exceljs's forms, and criteria read from a file kept while the 
   await p2.xlsx.load(await plainSheet.xlsx.writeBuffer());
   assert.equal(p2.getWorksheet("P")!.autoFilter, undefined);
 });
+
+test("spliceRows: insert, delete and replace rows; what points at cells follows", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  const other = wb.addWorksheet("T");
+  for (let r = 1; r <= 6; r++) ws.getRow(r).values = [r, r * 10];
+  ws.getCell("C6").value = { formula: "SUM(A1:A5)", result: 15 };
+  other.getCell("A1").value = { formula: "S!B4", result: 40 };
+  ws.mergeCells("A5:B5");
+  ws.getRow(4).font = { bold: true };
+  ws.getRow(4).height = 30;
+  wb.definedNames.add("S!$B$4", "four");
+
+  ws.spliceRows(3, 0, ["x"], ["y"]); // insert two rows before 3
+  assert.deepEqual(ws.getColumn(1).values.slice(1), [1, 2, "x", "y", 3, 4, 5, 6]);
+  assert.equal(ws.getCell("C8").formula, "SUM(A1:A7)");
+  assert.equal(other.getCell("A1").formula, "S!B6");
+  assert.deepEqual(ws.sheetcraft.merges, ["A7:B7"]);
+  assert.equal(ws.getCell("B7").isMerged, true);
+  assert.equal(ws.getRow(6).font?.bold, true);
+  assert.equal(ws.getRow(6).height, 30);
+  assert.equal(ws.getRow(4).font, undefined);
+  assert.deepEqual(wb.definedNames.getRanges("four").ranges, ["S!$B$6"]);
+  // a new cell in a moved styled row still takes the row's style
+  assert.equal(ws.getCell("F6").font?.bold, true);
+
+  ws.spliceRows(3, 2); // and delete them again
+  assert.deepEqual(ws.getColumn(1).values.slice(1), [1, 2, 3, 4, 5, 6]);
+  assert.equal(ws.getCell("C6").formula, "SUM(A1:A5)");
+  assert.equal(other.getCell("A1").formula, "S!B4");
+  assert.equal(ws.getRow(4).font?.bold, true);
+
+  ws.spliceRows(2, 1, ["a", "b"], ["c"]); // replace row 2 and insert one
+  assert.deepEqual(ws.getSheetValues().slice(1, 5).map((r) => r.slice(1)), [[1, 10], ["a", "b"], ["c"], [3, 30]]);
+  assert.equal(ws.getCell("C7").formula, "SUM(A1:A6)");
+  ws.spliceRows(2, 3, ["only"]); // replace one, delete two: the formula's range shrinks
+  assert.deepEqual(ws.getColumn(1).values.slice(1), [1, "only", 4, 5, 6]);
+  assert.equal(ws.getCell("C5").formula, "SUM(A1:A4)");
+
+  const back = new Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  assert.deepEqual(back.getWorksheet("S")!.getColumn(1).values.slice(1), [1, "only", 4, 5, 6]);
+  assert.equal(back.getWorksheet("T")!.getCell("A1").formula, "S!B3");
+});
+
+test("insertRow, insertRows and duplicateRow copy styles as exceljs", () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  ws.getRow(1).values = ["top", "x"];
+  ws.getCell("A1").font = { italic: true };
+  ws.getCell("C1").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFF0000" } }; // empty but styled
+  ws.getRow(1).height = 25;
+  ws.getRow(2).values = ["bottom"];
+  ws.getCell("A2").font = { bold: true };
+
+  const r = ws.insertRow(2, ["mid"], "i");
+  assert.equal(r.number, 2);
+  assert.equal(ws.getCell("A2").font?.italic, true);
+  assert.equal(ws.sheetcraft.getCell("C2"), undefined); // empty cells only with "+"
+  assert.equal(ws.getRow(2).height, 25);
+  ws.insertRow(2, ["mid2"], "i+");
+  assert.equal(ws.getCell("C2").fill?.type, "pattern");
+  ws.insertRow(1, ["first"], "o");
+  assert.equal(ws.getCell("A1").font?.italic, true);
+  assert.equal(ws.getCell("A1").value, "first");
+
+  const rows = ws.insertRows(5, [["p"], ["q"]], "o")!;
+  assert.deepEqual(rows.map((x) => x.number), [5, 6]);
+  assert.equal(ws.getCell("A5").font?.bold, true); // from the row below, "bottom"
+  assert.deepEqual(ws.getColumn(1).values.slice(1), ["first", "top", "mid2", "mid", "p", "q", "bottom"]);
+
+  ws.duplicateRow(2, 2, true);
+  assert.deepEqual(ws.getColumn(1).values.slice(1), ["first", "top", "top", "top", "mid2", "mid", "p", "q", "bottom"]);
+  assert.equal(ws.getCell("B4").value, "x");
+  assert.equal(ws.getCell("C4").fill?.type, "pattern");
+  assert.equal(ws.getRow(4).height, 25);
+  ws.duplicateRow(7, 1); // over row 8
+  assert.deepEqual(ws.getColumn(1).values.slice(1), ["first", "top", "top", "top", "mid2", "mid", "p", "p", "bottom"]);
+
+  ws.addRow(["last"], "i");
+  assert.equal(ws.getCell("A10").font?.bold, true);
+});
+
+test("spliceRows keeps tables, conditional formatting and the filter models in step", () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  const table = ws.addTable({ name: "T1", ref: "A3", columns: [{ name: "N", filterButton: true }], rows: [[1], [2]] });
+  ws.addConditionalFormatting({ ref: "C3:C9", rules: [{ type: "expression", priority: 1, formulae: ["C3>0"] }] });
+  const cfBefore = ws.conditionalFormattings;
+  ws.autoFilter = "E1:F4";
+  const far = wb.addWorksheet("Far");
+  far.addConditionalFormatting({ ref: "A1", rules: [{ type: "expression", priority: 1, formulae: ["A1>0"] }] });
+  const farList = far.conditionalFormattings;
+
+  ws.spliceRows(1, 0, ["new"]);
+  assert.equal(table.table.tableRef, "A4:A6");
+  assert.equal(table.table.ref, "A4");
+  assert.deepEqual(table.table.rows, [[1], [2]]);
+  assert.equal(ws.getTable("T1"), table);
+  assert.notEqual(ws.conditionalFormattings, cfBefore); // made again from the sheet
+  assert.equal(ws.conditionalFormattings[0].ref, "C4:C10");
+  assert.deepEqual((ws.conditionalFormattings[0].rules[0] as { formulae: string[] }).formulae, ["C4>0"]);
+  assert.equal(ws.autoFilter, "E2:F5");
+  assert.equal(far.conditionalFormattings, farList); // untouched: stays as given
+
+  // a table change not yet committed must be committed first; nothing moves
+  table.addRow([3]);
+  assert.throws(() => ws.spliceRows(1, 1), /commit\(\)/);
+  assert.equal(ws.getCell("A1").value, "new");
+  table.commit();
+  assert.equal(table.table.tableRef, "A4:A7");
+
+  ws.spliceRows(1, 1);
+  assert.equal(table.table.tableRef, "A3:A6");
+  assert.deepEqual(table.table.rows, [[1], [2], [3]]);
+  ws.autoFilter = "E1:F2";
+  ws.spliceRows(1, 2); // the filter's rows all go
+  assert.equal(ws.autoFilter, null);
+  assert.equal(table.table.tableRef, "A1:A4");
+});
+
+test("spliceRows that Excel would refuse changes nothing", () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  ws.getCell("A1").value = 1;
+  ws.getCell("B2").value = { formula: "TRANSPOSE(A1:A2)", shareType: "array" as const, ref: "B2:B3" };
+  assert.throws(() => ws.spliceRows(3, 0, ["x"]), /array formula/);
+  assert.throws(() => ws.spliceRows(3, 1), /array formula/);
+  assert.equal(ws.getCell("A1").value, 1);
+  assert.equal(ws.sheetcraft.getCell("A3"), undefined);
+  assert.throws(() => ws.spliceRows(0, 1), RangeError);
+  assert.throws(() => ws.spliceRows(1, -1), RangeError);
+});
+
+test("spliceRows: replaced rows keep references to them; row styles of replaced and deleted rows go", () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  const other = wb.addWorksheet("T");
+  for (let r = 1; r <= 8; r++) ws.getRow(r).values = [r, r * 10];
+  other.getCell("A1").value = { formula: "S!B2", result: 20 };
+  ws.getRow(2).font = { bold: true };
+  ws.getRow(5).font = { italic: true };
+  ws.getRow(6).font = { underline: true };
+  ws.spliceRows(2, 1, ["a"], ["b"]); // row 2 replaced in place, one row inserted after it
+  assert.equal(other.getCell("A1").formula, "S!B2");
+  assert.equal(ws.getCell("E2").font, undefined);
+  assert.equal(ws.getCell("E6").font?.italic, true);
+  ws.spliceRows(6, 1); // the italic row goes; the underlined one moves up
+  assert.equal(ws.getCell("F6").font?.underline, true);
+  assert.equal(ws.getCell("F7").font, undefined);
+  assert.equal(ws.getCell("F5").font, undefined);
+  // a merge that grows gets cells for its new places
+  ws.mergeCells("H20:H21");
+  ws.spliceRows(21, 0, []);
+  assert.deepEqual(ws.sheetcraft.merges, ["H20:H22"]);
+  assert.ok(ws.sheetcraft.getCell("H21") && ws.sheetcraft.getCell("H22"));
+});
+
+test("insertRows and insertRow: style sources and empty cells", () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  ws.getRow(1).values = ["one"];
+  ws.getCell("B1").border = { top: { style: "thin" } }; // empty but styled
+  ws.getRow(2).values = ["two"];
+  ws.getCell("A2").font = { bold: true };
+  ws.insertRows(2, [["p"], ["q"]], "i+");
+  assert.equal(ws.getCell("B2").border?.top?.style, "thin");
+  assert.equal(ws.getCell("B3").border?.top?.style, "thin");
+  ws.insertRow(5, ["pre"], "o"); // after the last row: nothing below to copy
+  assert.equal(ws.sheetcraft.getCell("B5"), undefined);
+  ws.insertRow(4, ["pre"], "o"); // copies "two", now below it
+  assert.equal(ws.getCell("A4").font?.bold, true);
+  assert.equal(ws.getCell("A5").value, "two");
+});

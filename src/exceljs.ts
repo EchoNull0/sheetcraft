@@ -180,6 +180,14 @@ interface EachOptions {
   includeEmpty?: boolean;
 }
 
+/** A row's values: an array from column A (or sparse, by column number), or an object by column key. */
+export type RowValues = CellValue[] | Record<string, CellValue>;
+/**
+ * How a new row takes its style, as exceljs: "n" not at all, "i" from the row above, "o" from the
+ * row below; with "+" the styles of empty cells are copied too.
+ */
+export type RowStyleOption = "n" | "i" | "i+" | "o" | "o+";
+
 // ---------------------------------------------------------------- style conversion
 
 const toColor = (c: Color | undefined): core.Color | undefined => {
@@ -915,10 +923,14 @@ export class Worksheet {
     readonly sheetcraft: core.Worksheet,
   ) {
     this.cf = new ConditionalFormattings(sheetcraft);
-    // exceljs has a cell for every position of a merge
-    for (const m of sheetcraft.merges) {
+    this.#fillMerges();
+  }
+
+  /** exceljs has a cell for every position of a merge. */
+  #fillMerges() {
+    for (const m of this.sheetcraft.merges) {
       const r = decodeRange(m);
-      for (let i = r.top; i <= r.bottom; i++) for (let j = r.left; j <= r.right; j++) sheetcraft.cell(i, j);
+      for (let i = r.top; i <= r.bottom; i++) for (let j = r.left; j <= r.right; j++) this.sheetcraft.cell(i, j);
     }
   }
 
@@ -1004,13 +1016,91 @@ export class Worksheet {
   }
 
   /** Add a row after the last one: an array of values from column A, or an object by column key. */
-  addRow(values: CellValue[] | Record<string, CellValue>): Row {
+  addRow(values: RowValues, style: RowStyleOption = "n"): Row {
     const row = this.getRow(this.rowCount + 1);
     row.values = values;
+    this.#styleOption(row.number, style);
     return row;
   }
-  addRows(rows: (CellValue[] | Record<string, CellValue>)[]): Row[] {
-    return rows.map((r) => this.addRow(r));
+  addRows(rows: RowValues[], style: RowStyleOption = "n"): Row[] {
+    return rows.map((r) => this.addRow(r, style));
+  }
+
+  // ---- inserting and removing rows
+
+  /**
+   * As exceljs: remove `count` rows at `start` and put a row for each of `inserts` there. Rows below
+   * move up or down as with Excel's Insert and Delete, so formulas, names, merges, rules, tables
+   * and pictures follow them (exceljs moves only values, styles and names). Rows given values are
+   * replaced whole: their old cells and row style go.
+   */
+  spliceRows(start: number, count: number, ...inserts: RowValues[]): void {
+    if (!Number.isInteger(start) || start < 1 || start > MAX_ROWS) throw new RangeError(`row out of range: ${start}`);
+    if (!Number.isInteger(count) || count < 0) throw new RangeError(`row count must be a whole number ≥ 0: ${count}`);
+    const kept = Math.min(count, inserts.length);
+    // move first: it throws, changing nothing, where Excel would refuse
+    this.workbook.shiftRows(this, start + kept, inserts.length - count);
+    inserts.forEach((v, i) => this.#replaceRow(start + i, v));
+  }
+  /** Insert a row of values before row `pos`. `style`: "i" copies the style of the row above, "o" of the row below; "+" also styles empty cells. */
+  insertRow(pos: number, values: RowValues, style: RowStyleOption = "n"): Row {
+    this.spliceRows(pos, 0, values);
+    this.#styleOption(pos, style);
+    return this.getRow(pos);
+  }
+  insertRows(pos: number, values: RowValues[], style: RowStyleOption = "n"): Row[] | undefined {
+    this.spliceRows(pos, 0, ...values);
+    if (style[0] === "o" || style[0] === "i")
+      for (let i = 0; i < values.length; i++) {
+        // as exceljs: "o" takes the row now below the inserted ones, the one that was at pos + i
+        const src = style[0] === "o" ? values.length + pos + i : pos - 1;
+        if (src >= 1 && this.findRow(src)) this.#copyStyle(src, pos + i, style[1] === "+");
+      }
+    return this.getRows(pos, values.length);
+  }
+  /** Copy row `rowNum` `count` times below it, inserting new rows or (insert false) writing over the ones there. */
+  duplicateRow(rowNum: number, count: number, insert = false): void {
+    const values = this.getRow(rowNum).values;
+    this.spliceRows(rowNum + 1, insert ? 0 : count, ...Array.from({ length: count }, () => values));
+    for (let i = 1; i <= count; i++) this.#copyStyle(rowNum, rowNum + i, true);
+  }
+
+  #styleOption(pos: number, style: RowStyleOption) {
+    if (style[0] === "o" && this.findRow(pos + 1)) this.#copyStyle(pos + 1, pos, style[1] === "+");
+    else if (style[0] === "i" && pos > 1 && this.findRow(pos - 1)) this.#copyStyle(pos - 1, pos, style[1] === "+");
+  }
+  /** Row `dest` takes row `src`'s style, its cells' styles (with `empty`, those of empty cells too) and its height. */
+  #copyStyle(src: number, dest: number, empty: boolean) {
+    const s = this.rowStyles.get(src);
+    if (s) this.rowStyles.set(dest, structuredClone(s));
+    else this.rowStyles.delete(dest);
+    const to = this.getRow(dest);
+    this.getRow(src).eachCell({ includeEmpty: empty }, (c, col) => {
+      to.getCell(col).style = c.style;
+    });
+    const h = this.getRow(src).height;
+    if (h !== to.height) to.height = h;
+  }
+  /** Clear row `n` (cells and row style) and give it these values. */
+  #replaceRow(n: number, values: RowValues) {
+    for (const c of [...(cellsByRow(this.sheetcraft).get(n) ?? [])]) this.sheetcraft.deleteCell(c.address);
+    this.rowStyles.delete(n);
+    this.#fillMerges();
+    this.getRow(n).values = values;
+  }
+
+  /** @internal After rows moved underneath: move row styles and follow the filter. */
+  rowsShifted(at: number, count: number) {
+    const styles = [...this.rowStyles];
+    this.rowStyles.clear();
+    for (const [r, s] of styles) {
+      if (r < at) this.rowStyles.set(r, s);
+      else if (count > 0) {
+        if (r + count <= MAX_ROWS) this.rowStyles.set(r + count, s);
+      } else if (r >= at - count) this.rowStyles.set(r + count, s);
+    }
+    // a filter set through autoFilter that moved gives its new range; one deleted gives null
+    if (this.#autoFilter && autoFilterRef(this.#autoFilter.value) !== this.sheetcraft.autoFilter?.ref) this.#autoFilter = this.sheetcraft.autoFilter ? undefined : { value: null };
   }
 
   eachRow(cb: (row: Row, rowNumber: number) => void): void;
@@ -2004,6 +2094,20 @@ export class Table {
     this.dirty = true;
   }
 
+  /** @internal A change waits for commit(). */
+  get pending(): boolean {
+    return this.#cache !== undefined;
+  }
+  /** @internal After rows moved underneath: take the table's new place and rows from the sheet. */
+  refresh(): void {
+    const t = this.table;
+    const r = decodeRange(this.sheetcraft.ref);
+    t.ref = encodeAddress(r.top, r.left);
+    t.tableRef = encodeRange(r);
+    if (t.autoFilterRef) t.autoFilterRef = encodeRange({ ...r, bottom: r.bottom - (t.totalsRow ? 1 : 0) });
+    t.rows = this.#cellRows(r.top + (t.headerRow ? 1 : 0), r.bottom - (t.totalsRow ? 1 : 0), r.left);
+  }
+
   /** @internal Remember the footprint before a change, and the rows as the cells hold them now. */
   cacheState(): void {
     if (this.#cache) return;
@@ -2378,6 +2482,10 @@ export class ConditionalFormattings {
   set list(v: ConditionalFormattingOptions[]) {
     this.#list = v ?? [];
   }
+  /** Forget the exceljs list, to make it again from the sheetcraft model. */
+  reset(): void {
+    this.#list = undefined;
+  }
 
   /** Write the exceljs list into the sheetcraft model, if it was used. */
   sync(): void {
@@ -2537,6 +2645,30 @@ export class Workbook {
     for (const s of this.#core.sheets) for (const t of s.tables) if (tableWrappers.get(t)?.dirty) tableWrappers.get(t)!.sync();
     for (const s of this.#core.sheets) this.#sheets.get(s)?.cf.sync();
     await this.#loadImageFiles();
+  }
+  /**
+   * @internal Insert (count > 0) or delete rows of a sheet through the sheetcraft model. The edit
+   * reaches every sheet (formulas, tables, rules), so changes held in exceljs models go into the
+   * sheetcraft one first, and the models are made again from it after.
+   */
+  shiftRows(ws: Worksheet, at: number, count: number): void {
+    if (count === 0) return;
+    for (const s of this.#core.sheets)
+      for (const t of s.tables) {
+        const w = tableWrappers.get(t);
+        if (w?.pending) throw new Error(`${ws.name}: commit() the changes to table ${t.name} before inserting or deleting rows`);
+        if (w?.dirty) w.sync();
+      }
+    for (const s of this.#core.sheets) this.#sheets.get(s)?.cf.sync();
+    const before = new Map(this.#core.sheets.map((s) => [s, JSON.stringify(s.conditionalFormats)]));
+    if (count > 0) ws.sheetcraft.insertRows(at, count);
+    else ws.sheetcraft.deleteRows(at, -count);
+    for (const s of this.#core.sheets) {
+      // a list the edit did not touch stays as given
+      if (JSON.stringify(s.conditionalFormats) !== before.get(s)) this.#sheets.get(s)?.cf.reset();
+      for (const t of s.tables) tableWrappers.get(t)?.refresh();
+    }
+    ws.rowsShifted(at, count);
   }
   /** Read image files added by filename into the pictures that use them. */
   async #loadImageFiles(): Promise<void> {

@@ -171,6 +171,26 @@ function build(lib, { strict = false } = {}) {
   fm.addConditionalFormatting({ ref: "F1:F2", rules: [{ type: "expression", formulae: ["F1>0"], style: {} }] });
   fm.removeConditionalFormatting((cf) => cf.ref !== "F1:F2");
   fm.autoFilter = "A1:D1";
+
+  // Inserting and removing rows. Left out, as exceljs moves only values, styles and names: formulas
+  // pointing below an edit, merges, and heights of rows below one (an inserted row keeps the height
+  // its place had in exceljs).
+  const rw = wb.addWorksheet("Rows");
+  for (let r = 1; r <= 10; r++) rw.getRow(r).values = [`r${r}`, r];
+  rw.getCell("C1").value = { formula: "B1*2", result: 2 };
+  rw.getRow(1).height = 24;
+  rw.getCell("A1").font = { bold: true };
+  rw.getCell("D1").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } };
+  rw.getCell("A4").font = { italic: true };
+  rw.getRow(6).font = { color: { argb: "FF00AA00" } };
+  wb.definedNames.add("Rows!$B$9", "nine");
+  rw.insertRow(3, ["ins", 1], "i");
+  rw.insertRows(5, [["a"], ["b", 2]], "o+");
+  rw.spliceRows(2, 1);
+  rw.spliceRows(4, 1, ["rep", 9]);
+  rw.duplicateRow(1, 2, true);
+  rw.spliceRows(12, 1, ["x"], ["y"]);
+  rw.addRow(["end"], "i");
   return wb;
 }
 
