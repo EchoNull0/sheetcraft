@@ -7,7 +7,7 @@ import { relType, relsFor, relsPath } from "./carry.js";
 import { drawingPaths, readPictures } from "./picture.js";
 import { tablePaths } from "./table.js";
 import {
-  bookPartPaths, commentPaths, readBookInfo, readHyperlinks, readLayout, readNotes, readRow, sheetTables, workbookPath, worksheetPath,
+  bookPartPaths, commentPaths, readBookInfo, readHyperlinks, readLayout, readNotes, readRow, sheetTables, type SharedFormulas, workbookPath, worksheetPath,
   type CellContext, type SheetPart,
 } from "./reader.js";
 import type { Note } from "./workbook.js";
@@ -107,6 +107,7 @@ export class WorkbookReader {
 
     const ctx = this.ctx;
     let prev = 0;
+    const shared: SharedFormulas = new Map();
     let ready: RowData[] = [];
     const parser = new XmlParser((el: XmlElement, parent: XmlElement) => {
       if (el.name !== "row" || parent.name !== "sheetData") return false;
@@ -120,6 +121,7 @@ export class WorkbookReader {
           if (!cell) cells.set(c, (cell = new Cell(r, c)));
           return cell;
         },
+        shared,
       );
       ready.push(rowData(prev, info, [...cells.values()]));
       parent.children.length = 0; // whitespace between rows

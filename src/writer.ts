@@ -1,5 +1,5 @@
 import { CellError, type Cell, type CellValue, type TextRun, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
-import { decodeRange, encodeAddress, encodeRange } from "./address.js";
+import { decodeRange, encodeAddress, encodeRange, type Range } from "./address.js";
 import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
 import { conditionalFormatsXml, dxfXml, readDxf, type CfStyle } from "./cf.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
@@ -372,7 +372,7 @@ function validationXml(ws: Worksheet, v: DataValidation): string {
 /** <row> elements for the given cells (row-major) and for rows that have settings but no cells. */
 export function rowsXml(ws: Worksheet, cells: Cell[], rows: Iterable<[number, RowInfo]>, sst: SharedStrings | null, styles: StyleTable, date1904: boolean): string {
   const parts: string[] = [];
-  cells = cells.filter((c) => !(c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined && c.styleName === undefined));
+  cells = cells.filter((c) => !(c.value === null && c.formula === undefined && c.arrayRange === undefined && c.numFmt === undefined && c.style === undefined && c.styleName === undefined));
   const rowInfo = new Map(rows);
   const rowNums = [...new Set([...cells.map((c) => c.row), ...[...rowInfo].filter(([, r]) => rowAttrs(r)).map(([n]) => n)])].sort((a, b) => a - b);
   let ci = 0;
@@ -531,6 +531,19 @@ function richRuns(c: Cell, defaultFont: Font): TextRun[] | undefined {
   return runs.map((r) => (r.font ? { text: r.text, font: { ...cellFont, ...r.font } } : { text: r.text }));
 }
 
+/** t="array" and its range for an array formula, checked; "" for an ordinary one. */
+function arrayAttrs(ws: Worksheet, c: Cell): string {
+  if (c.arrayRange === undefined) return "";
+  let range: Range;
+  try {
+    range = decodeRange(c.arrayRange);
+  } catch {
+    throw new Error(`${ws.name}!${c.address}: bad arrayRange "${c.arrayRange}"`);
+  }
+  if (range.top !== c.row || range.left !== c.col) throw new Error(`${ws.name}!${c.address}: arrayRange ${c.arrayRange} must start at the formula's cell`);
+  return ` t="array" ref="${encodeRange(range)}"`;
+}
+
 /** A <c>; strings go to sst, or inline (t="inlineStr") when sst is null. */
 function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings | null, styles: StyleTable, date1904: boolean): string {
   let fmt = c.numFmt;
@@ -540,8 +553,9 @@ function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings | null, styles: Styl
   }
   const s = styles.xfFor(fmt, c.style, c.styleName);
   const sAttr = s ? ` s="${s}"` : "";
-  const f = c.formula !== undefined ? `<f>${escapeText(c.formula)}</f>` : "";
   const r = c.address;
+  const f = c.formula !== undefined ? `<f${arrayAttrs(ws, c)}>${escapeText(c.formula)}</f>` : "";
+  if (c.arrayRange !== undefined && c.formula === undefined) throw new Error(`${ws.name}!${r}: arrayRange needs a formula`);
   if (v === null) return f ? `<c r="${r}"${sAttr}>${f}</c>` : `<c r="${r}"${sAttr}/>`;
   if (typeof v === "number") {
     if (!Number.isFinite(v)) throw new Error(`${ws.name}!${r}: cannot store ${v} in a cell`);

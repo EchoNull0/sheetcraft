@@ -10,12 +10,16 @@
   oracle.py makecf OUT        build an xlsx with one conditional format of each kind
   oracle.py tables FILE       print tables in sheetcraft's shape
   oracle.py maketables OUT    build an xlsx with tables of each kind
+  oracle.py translate JSON    move formulas [[formula, rows, cols], …] with openpyxl's Translator
+  oracle.py makearray OUT     build an xlsx with array formulas
 """
 import datetime as dt
 import json
 import sys
 
 import openpyxl
+from openpyxl.formula.translate import Translator
+from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.cell.cell import ERROR_CODES
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.hyperlink import Hyperlink
@@ -257,7 +261,10 @@ def dump(path):
                 item["style"] = style
             if c.style != "Normal":
                 item["styleName"] = c.style
-            if c.data_type == "f":
+            if isinstance(v, ArrayFormula):
+                item["formula"] = v.text[1:]
+                item["arrayRange"] = v.ref
+            elif c.data_type == "f":
                 item["formula"] = str(v)[1:]
             elif c.data_type == "e":
                 item["error"] = v
@@ -730,7 +737,33 @@ def make_pics(out):
     wb.save(out)
 
 
+def translate(spec):
+    out = []
+    for f, rows, cols in json.loads(spec):
+        origin = "M100"
+        dest = get_column_letter(13 + cols) + str(100 + rows)
+        out.append(Translator("=" + f, origin=origin).translate_formula(dest)[1:])
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def make_array(out):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Arr"
+    for i in range(1, 4):
+        ws.cell(i, 1, i)
+    ws["C1"] = ArrayFormula("C1:C3", "=A1:A3*2")
+    ws["E1"] = ArrayFormula("E1", "=SUM(A1:A3*A1:A3)")
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "translate":
+        translate(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "makearray":
+        make_array(sys.argv[2])
+        sys.exit()
     if sys.argv[1] == "pics":
         pics_out(sys.argv[2])
         sys.exit()

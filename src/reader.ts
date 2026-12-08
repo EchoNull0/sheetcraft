@@ -2,7 +2,8 @@ import { CellError, Workbook, type Cell, type CellValue, type RowInfo, type Data
 import { XmlParser, attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { deepFreeze, readFont, readStyleSheet, type Style } from "./styles.js";
-import { decodeAddress, decodeRange, encodeRange } from "./address.js";
+import { decodeAddress, decodeRange, encodeAddress, encodeRange } from "./address.js";
+import { translateFormula } from "./formula.js";
 import { readZip } from "./zip.js";
 import { palettes, readIndexedColors, readThemeColors, type Palette } from "./color.js";
 import { readConditionalFormats, readDxf, type CfStyle } from "./cf.js";
@@ -151,11 +152,18 @@ export function readBookInfo(files: Map<string, Uint8Array>): BookInfo {
 export const worksheetPath = (s: SheetPart, has: (p: string) => boolean) =>
   s.rel && !s.rel.external && relType(s.rel.type) === "worksheet" && has(s.rel.target) ? s.rel.target : undefined;
 
+/** Shared formulas met so far in a sheet, by si: the formula and the cell it was written for. */
+export type SharedFormulas = Map<string, { formula: string; row: number; col: number }>;
+
 /**
  * Decode one <row>: its settings go to `info(n)` when it has any, its cells to `cell(r, c)`.
  * `prev` is the previous row's number (rows without r follow it); returns this row's number.
+ * `shared` carries shared formulas from row to row; give each sheet a new one.
  */
-export function readRow(rowEl: XmlElement, prev: number, ctx: CellContext, info: (n: number) => RowInfo, cellAt: (r: number, c: number) => Cell): number {
+export function readRow(
+  rowEl: XmlElement, prev: number, ctx: CellContext, info: (n: number) => RowInfo, cellAt: (r: number, c: number) => Cell,
+  shared: SharedFormulas = new Map(),
+): number {
   let rowNum = rowEl.attrs.r ? Number(rowEl.attrs.r) : prev + 1;
   const ht = rowEl.attrs.ht;
   const custom = ht !== undefined && bool(rowEl.attrs.customHeight);
@@ -198,12 +206,23 @@ export function readRow(rowEl: XmlElement, prev: number, ctx: CellContext, info:
     const fmt = ctx.xfFmt[s];
     const style = ctx.xfStyle[s];
     const styleName = ctx.xfStyleName[s];
-    const formula = fEl && text(fEl) !== "" ? text(fEl) : undefined;
+    let formula = fEl && text(fEl) !== "" ? text(fEl) : undefined;
+    let arrayRange: string | undefined;
+    if (fEl?.attrs.t === "shared" && fEl.attrs.si !== undefined) {
+      // The first cell holds the formula; the others in the block only point to it by si.
+      const si = fEl.attrs.si;
+      if (formula !== undefined) shared.set(si, { formula, row: rowNum, col: colNum });
+      else {
+        const m = shared.get(si);
+        if (m) formula = translateFormula(m.formula, rowNum - m.row, colNum - m.col);
+      }
+    } else if (fEl?.attrs.t === "array" && formula !== undefined) arrayRange = fEl.attrs.ref ?? encodeAddress(rowNum, colNum);
     if (value === null && formula === undefined && fmt === undefined && style === undefined && styleName === undefined) continue;
     const cell = cellAt(rowNum, colNum);
     cell.value = value;
     if (runs) cell.richText = runs;
     if (formula !== undefined) cell.formula = formula;
+    if (arrayRange !== undefined) cell.arrayRange = arrayRange;
     if (fmt !== undefined) cell.numFmt = fmt;
     if (style !== undefined) cell.style = style;
     if (styleName !== undefined) cell.styleName = styleName;
@@ -230,9 +249,10 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     if (!path) continue;
     // Rows are decoded as they are parsed and then dropped, so the sheet's XML tree stays small.
     let rowNum = 0;
+    const shared: SharedFormulas = new Map();
     const parser = new XmlParser((el, parent) => {
       if (el.name !== "row" || parent.name !== "sheetData") return false;
-      rowNum = readRow(el, rowNum, ctx, (n) => ws.row(n), (r, c) => ws.cell(r, c));
+      rowNum = readRow(el, rowNum, ctx, (n) => ws.row(n), (r, c) => ws.cell(r, c), shared);
       parent.children.length = 0; // whitespace between rows
       return true;
     });

@@ -244,3 +244,31 @@ for (const opts of [{}, { zip64: "always" }]) {
   }
 }
 console.log("LibreOffice read the streamed files");
+
+// Array formulas: B1:B3 is one formula filling three cells; written as an ordinary formula only B1
+// would get a value. The shared-formula file is read and written back as plain formulas.
+{
+  const awb = new Workbook();
+  const as = awb.addSheet("Arr");
+  for (let r = 1; r <= 3; r++) as.set(`A${r}`, r);
+  Object.assign(as.cell("B1"), { formula: "A1:A3*10", arrayRange: "B1:B3" });
+  Object.assign(as.cell("C1"), { formula: "SUM(A1:A3*A1:A3)", arrayRange: "C1" });
+  as.cell("D1").formula = "A1+$A$1";
+  const af = join(dir, "array.xlsx");
+  writeFileSync(af, await write(awb));
+  execFileSync("soffice", ["--headless", "--convert-to", "csv", "--outdir", dir, af], { stdio: "inherit" });
+  const acsv = readFileSync(join(dir, "array.csv"), "utf8").trim().split(/\r?\n/);
+  const want = ["1,10,14,2", "2,20,,", "3,30,,"];
+  if (JSON.stringify(acsv) !== JSON.stringify(want)) {
+    console.error("array CSV:", JSON.stringify(acsv), "expected", JSON.stringify(want));
+    process.exit(1);
+  }
+  const aout = join(dir, "array-resaved");
+  execFileSync("soffice", ["--headless", "--convert-to", "xlsx", "--outdir", aout, af], { stdio: "inherit" });
+  const b1 = (await read(readFileSync(join(aout, "array.xlsx")))).sheet("Arr").getCell("B1");
+  if (b1?.arrayRange !== "B1:B3") {
+    console.error("array formula after LibreOffice re-save:", b1?.formula, b1?.arrayRange);
+    process.exit(1);
+  }
+}
+console.log("LibreOffice computed the array formulas");

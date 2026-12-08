@@ -58,6 +58,12 @@ export class Cell {
   }
   /** Formula without the leading "=". `value` holds the last calculated result, if any. */
   formula?: string;
+  /**
+   * For an array formula (entered with Ctrl+Shift+Enter): the range its results fill, such as
+   * "C1:C5", with this cell at its top-left. The other cells of the range hold only their values.
+   * Undefined for an ordinary formula.
+   */
+  arrayRange?: string;
   /** Number format code, e.g. "0.00%" or "yyyy-mm-dd". Undefined means General. */
   numFmt?: string;
   /**

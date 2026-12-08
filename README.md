@@ -183,6 +183,8 @@ for await (const row of book.rows("Data")) {
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
+Formulas: a shared formula (how Excel stores a formula filled down or across) is read into every cell of its block, with its references moved as Excel moves them, and written back as ordinary formulas. Array formulas (Ctrl+Shift+Enter) keep the range they fill in `cell.arrayRange`.
+
 Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles, rich text in cells.
 
 Layout: merged cells, column widths and hidden columns, row heights and hidden rows, row and column groups (`outlineLevel`, `collapsed`), frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
