@@ -19,8 +19,8 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
-    "typescript": "^5.9.3"
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   },
   "license": "MIT",
   "author": "EchoNull (https://www.npmjs.com/~echonull)",
