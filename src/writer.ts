@@ -1,4 +1,5 @@
-import { CellError, type Workbook, type Worksheet } from "./workbook.js";
+import { CellError, type Cell, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
+import { encodeAddress } from "./address.js";
 import { escapeAttr, escapeText } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
@@ -111,52 +112,150 @@ class SharedStrings {
   }
 }
 
-function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean): string {
-  const parts: string[] = [];
-  let curRow = 0;
-  for (const c of ws.cells()) {
-    if (c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined) continue;
-    if (c.row !== curRow) {
-      if (curRow) parts.push("</row>");
-      parts.push(`<row r="${c.row}">`);
-      curRow = c.row;
-    }
-    let fmt = c.numFmt;
-    const v = c.value;
-    if (v instanceof Date && fmt === undefined) {
-      fmt = v.getTime() % 86400000 === 0 ? DATE_FMT : DATETIME_FMT;
-    }
-    const s = styles.xfFor(fmt, c.style);
-    const sAttr = s ? ` s="${s}"` : "";
-    const f = c.formula !== undefined ? `<f>${escapeText(c.formula)}</f>` : "";
-    const r = c.address;
-    if (v === null) {
-      parts.push(f ? `<c r="${r}"${sAttr}>${f}</c>` : `<c r="${r}"${sAttr}/>`);
-    } else if (typeof v === "number") {
-      if (!Number.isFinite(v)) throw new Error(`${ws.name}!${r}: cannot store ${v} in a cell`);
-      parts.push(`<c r="${r}"${sAttr}>${f}<v>${numStr(v)}</v></c>`);
-    } else if (typeof v === "string") {
-      if (v.length > 32767) throw new Error(`${ws.name}!${r}: text longer than 32767 characters`);
-      if (f) parts.push(`<c r="${r}"${sAttr} t="str">${f}<v>${escapeText(v)}</v></c>`);
-      else parts.push(`<c r="${r}"${sAttr} t="s"><v>${sst.id(v)}</v></c>`);
-    } else if (typeof v === "boolean") {
-      parts.push(`<c r="${r}"${sAttr} t="b">${f}<v>${v ? 1 : 0}</v></c>`);
-    } else if (v instanceof Date) {
-      if (dateToSerial(v, date1904) < 0) throw new Error(`${ws.name}!${r}: date before ${date1904 ? 1904 : 1900} cannot be stored`);
-      parts.push(`<c r="${r}"${sAttr}>${f}<v>${numStr(dateToSerial(v, date1904))}</v></c>`);
-    } else if (v instanceof CellError) {
-      parts.push(`<c r="${r}"${sAttr} t="e">${f}<v>${escapeText(v.code)}</v></c>`);
-    } else {
-      throw new Error(`${ws.name}!${r}: unsupported value ${String(v)}`);
-    }
+interface SheetOut {
+  xml: string;
+  /** External hyperlink targets, written to the sheet's .rels as rId1, rId2, … */
+  links: string[];
+}
+
+const fmtNum = (n: number, what: string) => {
+  if (!Number.isFinite(n) || n < 0) throw new Error(`bad ${what}: ${n}`);
+  return numStr(n);
+};
+
+function rowAttrs(info: RowInfo | undefined): string {
+  if (!info) return "";
+  let a = "";
+  if (info.height !== undefined) a += ` ht="${fmtNum(info.height, "row height")}" customHeight="1"`;
+  if (info.hidden) a += ` hidden="1"`;
+  return a;
+}
+
+function colsXml(ws: Worksheet): string {
+  const cols = [...ws.columns].filter(([, c]) => c.width !== undefined || c.hidden).sort(([a], [b]) => a - b);
+  if (!cols.length) return "";
+  // Neighbouring columns with the same settings share one <col min max>.
+  const groups: { min: number; max: number; c: (typeof cols)[number][1] }[] = [];
+  for (const [n, c] of cols) {
+    const g = groups[groups.length - 1];
+    if (g && g.max === n - 1 && g.c.width === c.width && !!g.c.hidden === !!c.hidden) g.max = n;
+    else groups.push({ min: n, max: n, c });
   }
-  if (curRow) parts.push("</row>");
-  const dim = ws.dimension ?? "A1";
+  const items = groups.map(({ min, max, c }) => {
+    let a = ` min="${min}" max="${max}"`;
+    // Excel needs a width on every <col>; 8.43 is its default column width.
+    a += ` width="${c.width !== undefined ? fmtNum(c.width, "column width") : "8.43"}"`;
+    if (c.width !== undefined) a += ` customWidth="1"`;
+    if (c.hidden) a += ` hidden="1"`;
+    return `<col${a}/>`;
+  });
+  return `<cols>${items.join("")}</cols>`;
+}
+
+function sheetViewsXml(ws: Worksheet): string {
+  const f = ws.freeze;
+  if (!f || (!f.rows && !f.cols)) return "";
+  for (const [k, v] of Object.entries(f)) if (!Number.isInteger(v) || v < 0) throw new Error(`${ws.name}: bad freeze ${k}: ${v}`);
+  const pane = f.rows && f.cols ? "bottomRight" : f.rows ? "bottomLeft" : "topRight";
+  let a = "";
+  if (f.cols) a += ` xSplit="${f.cols}"`;
+  if (f.rows) a += ` ySplit="${f.rows}"`;
+  const tl = encodeAddress(f.rows + 1, f.cols + 1);
   return (
+    `<sheetViews><sheetView workbookViewId="0">` +
+    `<pane${a} topLeftCell="${tl}" activePane="${pane}" state="frozen"/>` +
+    `<selection pane="${pane}" activeCell="${tl}" sqref="${tl}"/>` +
+    `</sheetView></sheetViews>`
+  );
+}
+
+function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean): SheetOut {
+  const parts: string[] = [];
+  const links: string[] = [];
+  const hyperlinks: string[] = [];
+  const cells = ws.cells().filter((c) => !(c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined));
+  // Rows with settings but no cells still need a <row>.
+  const rowNums = [...new Set([...cells.map((c) => c.row), ...[...ws.rows].filter(([, r]) => rowAttrs(r)).map(([n]) => n)])].sort((a, b) => a - b);
+  let ci = 0;
+  for (const rn of rowNums) {
+    parts.push(`<row r="${rn}"${rowAttrs(ws.rows.get(rn))}>`);
+    for (; ci < cells.length && cells[ci].row === rn; ci++) parts.push(cellXml(ws, cells[ci], sst, styles, date1904));
+    parts.push("</row>");
+  }
+  for (const c of ws.cells()) {
+    if (c.hyperlink === undefined) continue;
+    let a = ` ref="${c.address}"`;
+    if (c.hyperlink.startsWith("#")) a += ` location="${escapeAttr(c.hyperlink.slice(1))}"`;
+    else {
+      links.push(c.hyperlink);
+      a += ` r:id="rId${links.length}"`;
+    }
+    if (c.hyperlinkTooltip !== undefined) a += ` tooltip="${escapeAttr(c.hyperlinkTooltip)}"`;
+    hyperlinks.push(`<hyperlink${a}/>`);
+  }
+  const dim = ws.dimension ?? "A1";
+  const merges = ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "";
+  const xml =
     HEAD +
     `<worksheet xmlns="${NS_MAIN}" xmlns:r="${NS_R}"><dimension ref="${dim}"/>` +
-    `<sheetData>${parts.join("")}</sheetData></worksheet>`
-  );
+    sheetViewsXml(ws) +
+    colsXml(ws) +
+    `<sheetData>${parts.join("")}</sheetData>` +
+    merges +
+    (hyperlinks.length ? `<hyperlinks>${hyperlinks.join("")}</hyperlinks>` : "") +
+    `</worksheet>`;
+  return { xml, links };
+}
+
+function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable, date1904: boolean): string {
+  let fmt = c.numFmt;
+  const v = c.value;
+  if (v instanceof Date && fmt === undefined) {
+    fmt = v.getTime() % 86400000 === 0 ? DATE_FMT : DATETIME_FMT;
+  }
+  const s = styles.xfFor(fmt, c.style);
+  const sAttr = s ? ` s="${s}"` : "";
+  const f = c.formula !== undefined ? `<f>${escapeText(c.formula)}</f>` : "";
+  const r = c.address;
+  if (v === null) return f ? `<c r="${r}"${sAttr}>${f}</c>` : `<c r="${r}"${sAttr}/>`;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new Error(`${ws.name}!${r}: cannot store ${v} in a cell`);
+    return `<c r="${r}"${sAttr}>${f}<v>${numStr(v)}</v></c>`;
+  }
+  if (typeof v === "string") {
+    if (v.length > 32767) throw new Error(`${ws.name}!${r}: text longer than 32767 characters`);
+    if (f) return `<c r="${r}"${sAttr} t="str">${f}<v>${escapeText(v)}</v></c>`;
+    return `<c r="${r}"${sAttr} t="s"><v>${sst.id(v)}</v></c>`;
+  }
+  if (typeof v === "boolean") return `<c r="${r}"${sAttr} t="b">${f}<v>${v ? 1 : 0}</v></c>`;
+  if (v instanceof Date) {
+    if (dateToSerial(v, date1904) < 0) throw new Error(`${ws.name}!${r}: date before ${date1904 ? 1904 : 1900} cannot be stored`);
+    return `<c r="${r}"${sAttr}>${f}<v>${numStr(dateToSerial(v, date1904))}</v></c>`;
+  }
+  if (v instanceof CellError) return `<c r="${r}"${sAttr} t="e">${f}<v>${escapeText(v.code)}</v></c>`;
+  throw new Error(`${ws.name}!${r}: unsupported value ${String(v)}`);
+}
+
+function definedNamesXml(wb: Workbook): string {
+  if (!wb.names.length) return "";
+  const seen = new Set<string>();
+  const items = wb.names.map((n) => {
+    if (!/^[\p{L}_\\][\p{L}\p{N}_.\\]*$/u.test(n.name) || /^[A-Za-z]{1,3}\d+$/.test(n.name) || /^[rRcC]$/.test(n.name))
+      throw new Error(`bad defined name: "${n.name}"`);
+    let a = ` name="${escapeAttr(n.name)}"`;
+    if (n.sheet !== undefined) {
+      const i = wb.sheets.findIndex((s) => s.name.toLowerCase() === n.sheet!.toLowerCase());
+      if (i < 0) throw new Error(`defined name ${n.name}: no sheet "${n.sheet}"`);
+      a += ` localSheetId="${i}"`;
+    }
+    const k = `${n.name.toLowerCase()}|${a.includes("localSheetId") ? n.sheet!.toLowerCase() : ""}`;
+    if (seen.has(k)) throw new Error(`duplicate defined name: "${n.name}"`);
+    seen.add(k);
+    if (n.hidden) a += ` hidden="1"`;
+    if (n.comment !== undefined) a += ` comment="${escapeAttr(n.comment)}"`;
+    return `<definedName${a}>${escapeText(n.ref.replace(/^=/, ""))}</definedName>`;
+  });
+  return `<definedNames>${items.join("")}</definedNames>`;
 }
 
 /** Shortest decimal text that round-trips, which is what JS gives us. */
@@ -170,9 +269,18 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   const styles = new StyleTable();
   const enc = new TextEncoder();
   const files: [string, string][] = [];
-  const sheetFiles = wb.sheets.map((ws, i) => {
-    const xml = sheetXml(ws, sst, styles, wb.date1904);
-    return [`xl/worksheets/sheet${i + 1}.xml`, xml] as [string, string];
+  const sheetFiles: [string, string][] = [];
+  wb.sheets.forEach((ws, i) => {
+    const { xml, links } = sheetXml(ws, sst, styles, wb.date1904);
+    sheetFiles.push([`xl/worksheets/sheet${i + 1}.xml`, xml]);
+    if (links.length)
+      sheetFiles.push([
+        `xl/worksheets/_rels/sheet${i + 1}.xml.rels`,
+        HEAD +
+          `<Relationships xmlns="${NS_PKG_REL}">` +
+          links.map((t, j) => `<Relationship Id="rId${j + 1}" Type="${REL}/hyperlink" Target="${escapeAttr(t)}" TargetMode="External"/>`).join("") +
+          `</Relationships>`,
+      ]);
   });
 
   const ct =
@@ -221,7 +329,9 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       (wb.date1904 ? `<workbookPr date1904="1"/>` : "") +
       `<sheets>` +
       wb.sheets.map((ws, i) => `<sheet name="${escapeAttr(ws.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("") +
-      `</sheets></workbook>`,
+      `</sheets>` +
+      definedNamesXml(wb) +
+      `</workbook>`,
   ]);
   const n = wb.sheets.length;
   files.push([

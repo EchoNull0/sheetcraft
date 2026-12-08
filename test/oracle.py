@@ -9,6 +9,9 @@ import sys
 
 import openpyxl
 from openpyxl.cell.cell import ERROR_CODES
+from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.hyperlink import Hyperlink
+from openpyxl.utils import get_column_letter
 from openpyxl.styles import Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
 
 
@@ -118,6 +121,81 @@ def style_in(cell, st):
         cell.protection = Protection(**st["protection"])
 
 
+def layout_out(ws):
+    cols = {}
+    for cd in ws.column_dimensions.values():
+        if not (cd.customWidth or cd.hidden):
+            continue
+        for n in range(cd.min or 1, (cd.max or cd.min or 1) + 1):
+            cols[get_column_letter(n)] = drop_none({"width": cd.width if cd.customWidth else None, "hidden": cd.hidden})
+    rows = {}
+    for n, rd in ws.row_dimensions.items():
+        info = drop_none({"height": rd.height if rd.customHeight else None, "hidden": rd.hidden})
+        if info:
+            rows[str(n)] = info
+    links = {}
+    for row in ws._cells.values():
+        h = row.hyperlink
+        if h is None:
+            continue
+        link = h.target if h.target else "#" + h.location
+        if h.target and h.location:
+            link += "#" + h.location
+        links[row.coordinate] = drop_none({"link": link, "tooltip": h.tooltip})
+    return {"merges": sorted(str(r) for r in ws.merged_cells.ranges), "columns": cols, "rows": rows,
+            "freeze": ws.freeze_panes, "links": links}
+
+
+def names_out(wb):
+    out = []
+    for n in wb.defined_names.values():
+        out.append(drop_none({"name": n.name, "ref": n.attr_text, "hidden": n.hidden, "comment": n.comment}))
+    for ws in wb.worksheets:
+        if ws.print_area:  # openpyxl moves _xlnm.Print_Area here and always quotes the sheet name
+            ref = ws.print_area
+            if ws.title.isidentifier():
+                ref = ref.replace(f"'{ws.title}'!", f"{ws.title}!")
+            out.append({"name": "_xlnm.Print_Area", "ref": ref, "sheet": ws.title})
+        for n in ws.defined_names.values():
+            out.append(drop_none({"name": n.name, "ref": n.attr_text, "sheet": ws.title, "hidden": n.hidden, "comment": n.comment}))
+    return out
+
+
+def layout_in(ws, sh):
+    for r in sh.get("merges", []):
+        ws.merge_cells(r)
+    for letter, info in sh.get("columns", {}).items():
+        cd = ws.column_dimensions[letter]
+        if "width" in info:
+            cd.width = info["width"]
+        if info.get("hidden"):
+            cd.hidden = True
+    for n, info in sh.get("rows", {}).items():
+        rd = ws.row_dimensions[int(n)]
+        if "height" in info:
+            rd.height = info["height"]
+        if info.get("hidden"):
+            rd.hidden = True
+    if sh.get("freeze"):
+        ws.freeze_panes = sh["freeze"]
+    for ref, info in sh.get("links", {}).items():
+        link = info["link"]
+        if link.startswith("#"):
+            h = Hyperlink(ref=ref, location=link[1:], tooltip=info.get("tooltip"))
+        else:
+            h = Hyperlink(ref=ref, target=link, tooltip=info.get("tooltip"))
+        ws[ref].hyperlink = h
+
+
+def names_in(wb, names):
+    for n in names:
+        d = DefinedName(n["name"], attr_text=n["ref"], hidden=n.get("hidden"), comment=n.get("comment"))
+        if "sheet" in n:
+            wb[n["sheet"]].defined_names[n["name"]] = d
+        else:
+            wb.defined_names[n["name"]] = d
+
+
 def dump(path):
     wb = openpyxl.load_workbook(path)  # formulas as text
     out = {"date1904": wb.epoch == openpyxl.utils.datetime.CALENDAR_MAC_1904, "sheets": []}
@@ -139,7 +217,10 @@ def dump(path):
             else:
                 item["value"] = enc(v)
             cells.append(item)
-        out["sheets"].append({"name": ws.title, "cells": cells})
+        sheet = {"name": ws.title, "cells": cells}
+        sheet.update(layout_out(ws))
+        out["sheets"].append(sheet)
+    out["names"] = names_out(wb)
     print(json.dumps(out, ensure_ascii=False))
 
 
@@ -167,6 +248,8 @@ def make(spec_path, out):
                 style_in(cell, c["style"])
             if "fmt" in c:
                 cell.number_format = c["fmt"]
+        layout_in(ws, sh)
+    names_in(wb, spec.get("names", []))
     wb.save(out)
 
 

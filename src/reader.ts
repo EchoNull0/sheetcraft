@@ -1,8 +1,8 @@
-import { CellError, Workbook, type CellValue } from "./workbook.js";
+import { CellError, Workbook, type CellValue, type DefinedName, type Worksheet } from "./workbook.js";
 import { attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { readStyleSheet, type Style } from "./styles.js";
-import { decodeAddress } from "./address.js";
+import { decodeAddress, decodeRange, encodeRange } from "./address.js";
 import { readZip } from "./zip.js";
 
 const dec = new TextDecoder();
@@ -18,18 +18,27 @@ function resolve(base: string, target: string): string {
   return parts.join("/");
 }
 
-function relsFor(files: Map<string, Uint8Array>, part: string): Map<string, { type: string; target: string }> {
+interface Rel {
+  type: string;
+  /** Package path for internal parts; the raw target (a URL) for external ones. */
+  target: string;
+  external: boolean;
+}
+
+function relsFor(files: Map<string, Uint8Array>, part: string): Map<string, Rel> {
   const i = part.lastIndexOf("/");
   const relPath = `${part.slice(0, i + 1)}_rels/${part.slice(i + 1)}.rels`;
-  const out = new Map<string, { type: string; target: string }>();
+  const out = new Map<string, Rel>();
   const data = files.get(relPath);
   if (!data) return out;
   for (const r of kids(parseXml(dec.decode(data)), "Relationship")) {
-    if (r.attrs.TargetMode === "External") continue;
-    out.set(r.attrs.Id, { type: r.attrs.Type, target: resolve(part, r.attrs.Target) });
+    const external = r.attrs.TargetMode === "External";
+    out.set(r.attrs.Id, { type: r.attrs.Type, target: external ? r.attrs.Target : resolve(part, r.attrs.Target), external });
   }
   return out;
 }
+
+const bool = (v: string | undefined) => v === "1" || v === "true";
 
 const relType = (t: string) => t.slice(t.lastIndexOf("/") + 1);
 
@@ -56,7 +65,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   wb.date1904 = pr ? ["1", "true"].includes(pr.attrs.date1904) : false;
 
   // shared strings
-  const sstPath = [...wbRels.values()].find((r) => relType(r.type) === "sharedStrings")?.target;
+  const sstPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "sharedStrings")?.target;
   const sst: string[] = [];
   if (sstPath && files.has(sstPath)) {
     for (const si of kids(parseXml(dec.decode(files.get(sstPath)!)), "si")) sst.push(stringItem(si));
@@ -66,7 +75,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   let xfFmt: (string | undefined)[] = [];
   let xfStyle: (Style | undefined)[] = [];
   const xfDate: boolean[] = [];
-  const stylesPath = [...wbRels.values()].find((r) => relType(r.type) === "styles")?.target;
+  const stylesPath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "styles")?.target;
   if (stylesPath && files.has(stylesPath)) {
     const sheet = readStyleSheet(parseXml(dec.decode(files.get(stylesPath)!)), BUILTIN_NUMFMTS);
     xfFmt = sheet.xfFmt;
@@ -78,13 +87,20 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   for (const sh of sheetsEl ? kids(sheetsEl, "sheet") : []) {
     const rel = wbRels.get(attr(sh, "id") ?? "");
     const ws = wb.addSheet(sh.attrs.name);
-    if (!rel || relType(rel.type) !== "worksheet" || !files.has(rel.target)) continue; // chartsheets etc.
+    if (!rel || rel.external || relType(rel.type) !== "worksheet" || !files.has(rel.target)) continue; // chartsheets etc.
     const doc = parseXml(dec.decode(files.get(rel.target)!));
+    readLayout(doc, ws);
     const data = kid(doc, "sheetData");
     if (!data) continue;
     let rowNum = 0;
     for (const rowEl of kids(data, "row")) {
       rowNum = rowEl.attrs.r ? Number(rowEl.attrs.r) : rowNum + 1;
+      const ht = rowEl.attrs.ht;
+      if ((ht !== undefined && bool(rowEl.attrs.customHeight)) || bool(rowEl.attrs.hidden)) {
+        const info = ws.row(rowNum);
+        if (ht !== undefined && bool(rowEl.attrs.customHeight)) info.height = Number(ht);
+        if (bool(rowEl.attrs.hidden)) info.hidden = true;
+      }
       let colNum = 0;
       for (const c of kids(rowEl, "c")) {
         if (c.attrs.r) {
@@ -121,6 +137,62 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         if (style !== undefined) cell.style = style;
       }
     }
+    // hyperlinks come after sheetData; attach once cells exist
+    const hl = kid(doc, "hyperlinks");
+    if (hl) {
+      const rels = relsFor(files, rel.target);
+      for (const h of kids(hl, "hyperlink")) {
+        if (!h.attrs.ref) continue;
+        const id = attr(h, "id");
+        const target = id !== undefined ? rels.get(id) : undefined;
+        let link: string | undefined;
+        if (target?.external) link = target.target + (h.attrs.location ? `#${h.attrs.location}` : "");
+        else if (h.attrs.location !== undefined) link = `#${h.attrs.location}`;
+        if (link === undefined) continue;
+        // A hyperlink may cover a range; Excel stores it once, we put it on the top-left cell.
+        const r = decodeRange(h.attrs.ref);
+        const cell = ws.cell(r.top, r.left);
+        cell.hyperlink = link;
+        if (h.attrs.tooltip !== undefined) cell.hyperlinkTooltip = h.attrs.tooltip;
+      }
+    }
+  }
+
+  const dn = kid(wbXml, "definedNames");
+  for (const d of dn ? kids(dn, "definedName") : []) {
+    const n: DefinedName = { name: d.attrs.name, ref: text(d) };
+    if (d.attrs.localSheetId !== undefined) {
+      const s = wb.sheets[Number(d.attrs.localSheetId)];
+      if (!s) continue;
+      n.sheet = s.name;
+    }
+    if (bool(d.attrs.hidden)) n.hidden = true;
+    if (d.attrs.comment !== undefined) n.comment = d.attrs.comment;
+    wb.names.push(n);
   }
   return wb;
+}
+
+/** Column widths, frozen panes and merged cells. */
+function readLayout(doc: XmlElement, ws: Worksheet) {
+  const cols = kid(doc, "cols");
+  for (const c of cols ? kids(cols, "col") : []) {
+    const custom = bool(c.attrs.customWidth) && c.attrs.width !== undefined;
+    const hidden = bool(c.attrs.hidden);
+    if (!custom && !hidden) continue;
+    const min = Number(c.attrs.min), max = Math.min(Number(c.attrs.max), 16384);
+    for (let n = min; n <= max; n++) {
+      const info = ws.column(n);
+      if (custom) info.width = Number(c.attrs.width);
+      if (hidden) info.hidden = true;
+    }
+  }
+  const view = kid(kid(doc, "sheetViews") ?? doc, "sheetView");
+  const pane = view && kid(view, "pane");
+  if (pane && (pane.attrs.state === "frozen" || pane.attrs.state === "frozenSplit")) {
+    const rows = Number(pane.attrs.ySplit ?? 0), cols = Number(pane.attrs.xSplit ?? 0);
+    if (rows || cols) ws.freeze = { rows, cols };
+  }
+  const mc = kid(doc, "mergeCells");
+  for (const m of mc ? kids(mc, "mergeCell") : []) if (m.attrs.ref) ws.merges.push(encodeRange(decodeRange(m.attrs.ref)));
 }

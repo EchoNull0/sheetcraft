@@ -1,4 +1,4 @@
-import { decodeAddress, encodeAddress } from "./address.js";
+import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
 import type { Style } from "./styles.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
@@ -23,6 +23,10 @@ export class Cell {
    * `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
    */
   style?: Style;
+  /** Link target: a URL ("https://…", "mailto:…") or a place in the workbook starting with "#" ("#Sheet2!A1"). */
+  hyperlink?: string;
+  /** Text shown when hovering over the link. */
+  hyperlinkTooltip?: string;
   constructor(
     readonly row: number,
     readonly col: number,
@@ -34,9 +38,35 @@ export class Cell {
 
 const key = (row: number, col: number) => row * 16385 + col;
 
+export interface ColumnInfo {
+  /** Width in characters of the default font's digit, as Excel shows it. */
+  width?: number;
+  hidden?: boolean;
+}
+
+export interface RowInfo {
+  /** Height in points. */
+  height?: number;
+  hidden?: boolean;
+}
+
+/** Frozen rows at the top and columns at the left. */
+export interface Freeze {
+  rows: number;
+  cols: number;
+}
+
 export class Worksheet {
   /** Cells keyed internally by position; use cell()/getCell()/cells(). */
   private readonly map = new Map<number, Cell>();
+  /** Merged ranges as "A1:B2". Use merge()/unmerge() to keep them valid. */
+  readonly merges: string[] = [];
+  /** Column widths and visibility by 1-based column number. Use column(). */
+  readonly columns = new Map<number, ColumnInfo>();
+  /** Row heights and visibility by 1-based row number. Use row(). */
+  readonly rows = new Map<number, RowInfo>();
+  /** Frozen panes, e.g. { rows: 1, cols: 0 } keeps the header row in view. */
+  freeze?: Freeze;
 
   constructor(public name: string) {
     validateSheetName(name);
@@ -91,6 +121,41 @@ export class Worksheet {
     this.map.delete(key(row, col));
   }
 
+  /** Column settings (created on first use). Accepts a number or a letter name such as "C". */
+  column(col: number | string): ColumnInfo {
+    const n = typeof col === "string" ? nameToCol(col) : col;
+    encodeAddress(1, n);
+    let c = this.columns.get(n);
+    if (!c) this.columns.set(n, (c = {}));
+    return c;
+  }
+
+  /** Row settings (created on first use). */
+  row(row: number): RowInfo {
+    if (!Number.isInteger(row) || row < 1 || row > MAX_ROWS) throw new RangeError(`row out of range: ${row}`);
+    let r = this.rows.get(row);
+    if (!r) this.rows.set(row, (r = {}));
+    return r;
+  }
+
+  /** Merge a range such as "A1:C2". Throws if it overlaps an existing merge or is a single cell. */
+  merge(ref: string) {
+    const r = decodeRange(ref);
+    if (r.top === r.bottom && r.left === r.right) throw new Error(`cannot merge a single cell: ${ref}`);
+    for (const m of this.merges)
+      if (rangesOverlap(r, decodeRange(m))) throw new Error(`${ref} overlaps merged range ${m}`);
+    this.merges.push(encodeRange(r));
+  }
+
+  /** Remove the merge that covers the given cell or range; returns whether one was removed. */
+  unmerge(ref: string): boolean {
+    const r = decodeRange(ref);
+    const i = this.merges.findIndex((m) => rangesOverlap(r, decodeRange(m)));
+    if (i < 0) return false;
+    this.merges.splice(i, 1);
+    return true;
+  }
+
   /** All cells in row-major order. */
   cells(): Cell[] {
     return [...this.map.values()].sort((a, b) => a.row - b.row || a.col - b.col);
@@ -140,8 +205,21 @@ export function validateSheetName(name: string) {
   if (name.toLowerCase() === "history") throw new Error(`"History" is a reserved sheet name`);
 }
 
+/** A defined name: a named cell, range, constant or formula. */
+export interface DefinedName {
+  name: string;
+  /** What it refers to, without "=": "Sheet1!$A$1:$B$5", "0.08", "SUM(Data!$B:$B)". */
+  ref: string;
+  /** Sheet name if the name is local to one sheet; undefined for workbook scope. */
+  sheet?: string;
+  hidden?: boolean;
+  comment?: string;
+}
+
 export class Workbook {
   readonly sheets: Worksheet[] = [];
+  /** Defined names. Built-in names such as print areas use the "_xlnm." prefix. */
+  readonly names: DefinedName[] = [];
   /** Use the 1904 date system (old Mac Excel files). */
   date1904 = false;
 
@@ -162,6 +240,9 @@ export class Workbook {
 
   removeSheet(name: string) {
     const i = this.sheets.findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
-    if (i >= 0) this.sheets.splice(i, 1);
+    if (i < 0) return;
+    const removed = this.sheets[i].name.toLowerCase();
+    this.sheets.splice(i, 1);
+    for (let j = this.names.length - 1; j >= 0; j--) if (this.names[j].sheet?.toLowerCase() === removed) this.names.splice(j, 1);
   }
 }

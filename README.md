@@ -37,13 +37,28 @@ ws.cell("A1").style = {
 
 Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. A font you set is filled in from the default (Calibri 11), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
 
+### Layout
+
+```ts
+ws.merge("A1:C1");
+ws.column("B").width = 20;              // or ws.column(2)
+ws.column("C").hidden = true;
+ws.row(1).height = 30;                   // points
+ws.freeze = { rows: 1, cols: 0 };        // keep the header row in view
+ws.cell("A2").hyperlink = "https://example.com";
+ws.cell("A3").hyperlink = "#Summary!B2"; // a place in the workbook
+wb.names.push({ name: "Rate", ref: "0.08" }, { name: "Total", ref: "Sales!$B$2:$B$9" });
+```
+
 ## Supported so far
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
 Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
 
-Planned: merged cells, column widths, frozen panes, hyperlinks, comments, data validation, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
+Layout: merged cells, column widths and hidden columns, row heights and hidden rows, frozen panes, hyperlinks (web, mail and inside the workbook), defined names (workbook and sheet scope).
+
+Planned: comments, data validation, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
 
 ## Development
 

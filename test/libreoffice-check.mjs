@@ -19,6 +19,14 @@ ws.cell("C4").formula = "B2*3";
 ws.cell("A1").style = { font: { bold: true, color: { rgb: "FFFF0000" } }, fill: { type: "pattern", pattern: "solid", fgColor: { rgb: "FFFFFF00" } } };
 ws.cell("B1").style = { border: { bottom: { style: "thick" } }, alignment: { horizontal: "center", wrapText: true } };
 ws.cell("C1").style = { font: { italic: true, size: 16, name: "Arial" } };
+// layout
+ws.set("A6", "merged");
+ws.merge("A6:B6");
+ws.column("D").width = 25;
+ws.row(7).height = 30;
+ws.freeze = { rows: 1, cols: 0 };
+ws.set("E1", "link").hyperlink = "https://example.com/";
+wb.names.push({ name: "Total", ref: "Data!$A$2:$C$2" });
 const file = join(dir, "check.xlsx");
 writeFileSync(file, await write(wb));
 execFileSync("soffice", ["--headless", "--convert-to", "csv:Text - txt - csv (StarCalc):44,34,76", "--outdir", dir, file], { stdio: "inherit" });
@@ -29,6 +37,9 @@ const expected = [
   "TRUE,FALSE,#N/A",
   "2024-02-29 13:05:07,12.50%,-6",
 ];
+// E1 holds the link text; the CSV rows gain a trailing column from it.
+expected[0] += ",link";
+for (let i = 1; i < expected.length; i++) expected[i] += ",";
 let ok = true;
 expected.forEach((line, i) => {
   if (csv[i] !== line) {
@@ -39,7 +50,8 @@ expected.forEach((line, i) => {
 
 const out = join(dir, "resaved");
 execFileSync("soffice", ["--headless", "--convert-to", "xlsx", "--outdir", out, file], { stdio: "inherit" });
-const back = (await read(readFileSync(join(out, "check.xlsx")))).sheet(0);
+const wbBack = await read(readFileSync(join(out, "check.xlsx")));
+const back = wbBack.sheet(0);
 const st = (ref) => back.getCell(ref)?.style ?? {};
 const checks = [
   ["A1 bold", st("A1").font?.bold === true],
@@ -50,12 +62,22 @@ const checks = [
   ["B1 wrapped", st("B1").alignment?.wrapText === true],
   ["C1 italic Arial 16", st("C1").font?.italic === true && st("C1").font?.name === "Arial" && st("C1").font?.size === 16],
   ["B4 percent format kept", back.getCell("B4")?.numFmt === "0.00%"],
+  ["A6:B6 merged", back.merges.includes("A6:B6")],
+  ["D width about 25", Math.abs((back.columns.get(4)?.width ?? 0) - 25) < 1],
+  ["row 7 height about 30", Math.abs((back.rows.get(7)?.height ?? 0) - 30) < 1],
+  ["first row frozen", back.freeze?.rows === 1 && back.freeze?.cols === 0],
+  ["E1 link", back.getCell("E1")?.hyperlink === "https://example.com/"],
+  ["name Total", wbBack.names.some((n) => n.name === "Total" && n.ref.replace(/'/g, "") === "Data!$A$2:$C$2")],
 ];
 for (const [name, pass] of checks) {
   if (!pass) {
     ok = false;
-    console.error(`after LibreOffice re-save: ${name} failed`, JSON.stringify(back.cells().slice(0, 3).map((c) => [c.address, c.style])));
+    console.error(`after LibreOffice re-save: ${name} failed`);
   }
 }
-if (!ok) process.exit(1);
+if (!ok) {
+  console.error("styles:", JSON.stringify(back.cells().slice(0, 3).map((c) => [c.address, c.style])));
+  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, e1: back.getCell("E1")?.hyperlink }));
+  process.exit(1);
+}
 console.log("LibreOffice read the file as expected");

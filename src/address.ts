@@ -37,3 +37,32 @@ export function decodeAddress(ref: string): { row: number; col: number } {
   if (row < 1 || row > MAX_ROWS) throw new RangeError(`row out of range: ${ref}`);
   return { row, col: nameToCol(m[1]) };
 }
+
+export interface Range {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+}
+
+/** "B2:D5" (or a single cell "B2") → bounds, normalised so top ≤ bottom and left ≤ right. */
+export function decodeRange(ref: string): Range {
+  const [a, b = a] = ref.split(":");
+  const p = decodeAddress(a);
+  const q = decodeAddress(b);
+  return {
+    top: Math.min(p.row, q.row),
+    left: Math.min(p.col, q.col),
+    bottom: Math.max(p.row, q.row),
+    right: Math.max(p.col, q.col),
+  };
+}
+
+export function encodeRange(r: Range): string {
+  const a = encodeAddress(r.top, r.left);
+  const b = encodeAddress(r.bottom, r.right);
+  return a === b ? a : `${a}:${b}`;
+}
+
+export const rangesOverlap = (a: Range, b: Range) =>
+  a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom;
