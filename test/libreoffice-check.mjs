@@ -137,7 +137,12 @@ const checks = [
   ["data bar", cfRules(back).some((r) => r.type === "dataBar")],
   ["D5 note", back.getCell("D5")?.note?.text === "note on an empty cell"],
   ["autoFilter range", back.autoFilter?.ref === "A1:C4"],
-  ["autoFilter criteria", JSON.stringify(back.autoFilter?.columns?.find((c) => c.colId === 1)?.criteria) === JSON.stringify({ type: "custom", filters: [{ operator: "notEqual", val: "zzz" }] })],
+  // LibreOffice writes and="1" even for a single comparison, where it makes no difference.
+  ["autoFilter criteria", (() => {
+    const k = back.autoFilter?.columns?.find((c) => c.colId === 1)?.criteria;
+    return k?.type === "custom" && k.filters.length === 1 && k.filters[0].operator === "notEqual" && k.filters[0].val === "zzz";
+  })()],
+  ["_FilterDatabase name kept", wbBack.names.some((n) => n.name === "_xlnm._FilterDatabase" && n.sheet === "Data" && n.hidden && n.ref.replace(/'/g, "") === "Data!$A$1:$C$4")],
   ["name Total", wbBack.names.some((n) => n.name === "Total" && n.ref.replace(/'/g, "") === "Data!$A$2:$C$2")],
 ];
 for (const [name, pass] of checks) {
