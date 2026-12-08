@@ -8,6 +8,7 @@ import { palettes, readIndexedColors, readThemeColors, type Palette } from "./co
 import { readConditionalFormats, readDxf, type CfStyle } from "./cf.js";
 import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Pkg, type Rel } from "./carry.js";
 import { readTables } from "./table.js";
+import { readPictures } from "./picture.js";
 
 const dec = new TextDecoder();
 /** Characters of sheet XML parsed per step. */
@@ -246,6 +247,7 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     for (const n of readNotes(files, commentPaths(rels, has))) ws.cell(n.row, n.col).note = n.note;
     readHyperlinks(doc, rels, ws);
     sheetTables(wb, ws, doc, rels, pkg, files, true);
+    ws.pictures.push(...readPictures(ws, doc, rels, pkg, (p) => files.get(p), true));
   }
   return wb;
 }

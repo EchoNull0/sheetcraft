@@ -4,6 +4,7 @@ import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
 import { conditionalFormatsXml, dxfXml, readDxf, type CfStyle } from "./cf.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
+import { MediaPool, drawingXml, type DrawingOut } from "./picture.js";
 import { checkTables, columnNames, tableXml, type TableSource } from "./table.js";
 import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, runPropsXml, stableKey, type Font, type NamedStyle, type Style } from "./styles.js";
 import {
@@ -411,12 +412,13 @@ export const SHEET_DATA = "\u0000";
  */
 export function sheetFrame(
   ws: Worksheet,
-  o: { src?: SheetSource; styles: StyleTable; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number; tables?: number },
+  o: { src?: SheetSource; styles: StyleTable; dimension?: string; hyperlinks: string; links: number; notes: boolean; rowDepth?: number; tables?: number; drawing?: boolean },
 ): { xml: string; kept?: RelMap } {
   const { src } = o;
-  // Relationship ids: links, then the notes' two, then tables, then kept parts.
+  // Relationship ids: links, then the notes' two, then tables, then the drawing, then kept parts.
   const tableBase = o.links + (o.notes ? 2 : 0);
   const tables = o.tables ?? 0;
+  const keptBase = tableBase + tables + (o.drawing ? 1 : 0);
   const gen: Record<string, string> = {
     dimension: o.dimension ? `<dimension ref="${o.dimension}"/>` : "",
     sheetViews: sheetViewsXml(ws, src),
@@ -431,6 +433,7 @@ export function sheetFrame(
       ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
       : "",
     hyperlinks: o.hyperlinks ? `<hyperlinks>${o.hyperlinks}</hyperlinks>` : "",
+    drawing: o.drawing ? `<drawing r:id="rId${tableBase + tables + 1}"/>` : "",
     legacyDrawing: o.notes ? `<legacyDrawing r:id="rId${o.links + 2}"/>` : "",
     tableParts: tables
       ? `<tableParts count="${tables}">${Array.from({ length: tables }, (_, j) => `<tablePart r:id="rId${tableBase + j + 1}"/>`).join("")}</tableParts>`
@@ -439,7 +442,7 @@ export function sheetFrame(
   let kept: RelMap | undefined;
   let keptXml = new Map<number, string>();
   if (src) {
-    kept = new RelMap(src.pkg, src.rels, tableBase + tables + 1);
+    kept = new RelMap(src.pkg, src.rels, keptBase + 1);
     // The source's VML drawing holds its note boxes; we draw ours. Without notes it may hold form controls: keep it.
     const carried = src.carried.filter(
       (c) => c.el.name !== "sheetFormatPr" && !(c.el.name === "legacyDrawing" && (o.notes || src.hadNotes)),
@@ -454,13 +457,13 @@ export function sheetFrame(
   return { xml, kept };
 }
 
-function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean): SheetOut {
+function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date1904: boolean, drawing: boolean): SheetOut {
   const all = ws.cells();
   const links: string[] = [];
   const hyperlinks = all.map((c) => hyperlinkXml(ws, c, links)).join("");
   const notes = all.filter((c) => c.note !== undefined);
   const { xml, kept } = sheetFrame(ws, {
-    src: sheetSources.get(ws), styles, dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0, tables: ws.tables.length,
+    src: sheetSources.get(ws), styles, dimension: ws.dimension ?? "A1", hyperlinks, links: links.length, notes: notes.length > 0, tables: ws.tables.length, drawing,
   });
   // A function replacement, so "$" in the rows is not read as a pattern.
   return { xml: xml.replace(SHEET_DATA, () => rowsXml(ws, all, ws.rows, sst, styles, date1904)), links, notes, kept };
@@ -616,11 +619,22 @@ export function tableParts(
   return { rels, files, linked };
 }
 
+/** A sheet's drawing as a part, linked from the sheet as relationship `id`. */
+export function drawingPart(ws: Worksheet, media: MediaPool, counter: { n: number }): { out: DrawingOut; path: string; rel: (id: number) => string } | undefined {
+  const out = drawingXml(ws, ws.pictures, media);
+  if (!out) return undefined;
+  const k = ++counter.n;
+  return { out, path: `xl/drawings/drawing${k}.xml`, rel: (id) => `<Relationship Id="rId${id}" Type="${REL}/drawing" Target="../drawings/drawing${k}.xml"/>` };
+}
+
 export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   checkSheets(wb);
   checkTables(wb);
   const tableCount = { n: 0 };
   const tablePaths: string[] = [];
+  const media = new MediaPool();
+  const drawingCount = { n: 0 };
+  const drawings: { path: string; out: DrawingOut }[] = [];
   const linkedTables: { path: string; src: TableSource }[] = [];
   const book = bookSources.get(wb);
   const sst = new SharedStrings();
@@ -639,7 +653,8 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       return;
     }
     const path = `xl/worksheets/sheet${i + 1}.xml`;
-    const { xml, links, notes, kept } = sheetXml(ws, sst, styles, wb.date1904);
+    const dp = drawingPart(ws, media, drawingCount);
+    const { xml, links, notes, kept } = sheetXml(ws, sst, styles, wb.date1904, !!dp);
     sheetFiles.push([path, xml]);
     const rels = links.map((t, j) => `<Relationship Id="rId${j + 1}" Type="${REL}/hyperlink" Target="${escapeAttr(t)}" TargetMode="External"/>`);
     if (notes.length) {
@@ -655,6 +670,10 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     sheetFiles.push(...tp.files);
     tablePaths.push(...tp.files.map(([p]) => p));
     linkedTables.push(...tp.linked);
+    if (dp) {
+      rels.push(dp.rel(rels.length + 1));
+      drawings.push({ path: dp.path, out: dp.out });
+    }
     // Kept relationships are added once the parts they point at have been copied (below).
     if (kept?.used.length) sheetKept.push({ path, kept, rels });
     else if (rels.length) sheetFiles.push([`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, relsXml(rels)]);
@@ -680,6 +699,7 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       .concat(hasCore ? [] : ["docProps/core.xml"])
       .concat(sheetFiles.map(([p]) => p), sheetKept.map(({ path }) => path.replace("worksheets/", "worksheets/_rels/") + ".rels"))
       .concat(linkedTables.map(({ path }) => relsPath(path)))
+      .concat(drawings.flatMap(({ path }) => [path, relsPath(path)]), [...media.parts.keys()])
       .map((p) => p.toLowerCase()),
   );
   const copier = new PartCopier(reserved);
@@ -688,6 +708,11 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     const map = new RelMap(src.pkg, src.rels, 1);
     for (const id of src.rels.keys()) map.keep(id);
     sheetFiles.push([relsPath(path), relsXml(copier.relsXml(path, map))]);
+  }
+  for (const { path, out } of drawings) {
+    const items = out.rels.concat(out.kept ? copier.relsXml(path, out.kept) : []);
+    sheetFiles.push([path, out.xml]);
+    if (items.length) sheetFiles.push([relsPath(path), relsXml(items)]);
   }
   for (const { path, kept, rels } of sheetKept) sheetFiles.push([path.replace("worksheets/", "worksheets/_rels/") + ".rels", relsXml(rels.concat(copier.relsXml(path, kept)))]);
   const chartPaths = new Map<number, string>();
@@ -704,6 +729,8 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       sst: sst.list.length > 0,
       noteSheets,
       tables: tablePaths,
+      drawings: drawings.map(({ path }) => path),
+      mediaTypes: media.types,
       chartsheets: (i) => chartsheets.has(i),
       chartPath: (i) => chartPaths.get(i),
       contentTypes: (defaults) => copier.contentTypes(defaults),
@@ -718,6 +745,7 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   files.push(["xl/styles.xml", styles.toXml()]);
   if (sst.list.length) files.push(["xl/sharedStrings.xml", sst.toXml()]);
   const entries: ZipEntry[] = files.map(([name, xml]) => ({ name, data: enc.encode(xml) }));
+  for (const [name, data] of media.parts) entries.push({ name, data });
   for (const [name, p] of copier.parts) entries.push({ name, data: p.data });
   return writeZip(entries);
 }
@@ -729,6 +757,9 @@ export interface BookParts {
   noteSheets: number[];
   /** Paths of the table parts. */
   tables?: string[];
+  /** Paths of the drawing parts, and the content types of the images they show (by extension). */
+  drawings?: string[];
+  mediaTypes?: Map<string, string>;
   chartsheets?: (i: number) => boolean;
   chartPath?: (i: number) => string | undefined;
   /** Content types of copied parts; may add Default entries. */
@@ -755,6 +786,7 @@ export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
     ["xml", "application/xml"],
   ]);
   if (noteSheets.length) defaults.set("vml", `${CT}.vmlDrawing`);
+  for (const [e, t] of o.mediaTypes ?? []) defaults.set(e, t);
   const sheetOverrides = wb.sheets
     .map((_, i) => (isChart(i) ? "" : `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}.spreadsheetml.worksheet+xml"/>`))
     .join("");
@@ -767,6 +799,7 @@ export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
     sheetOverrides +
     noteSheets.map((k) => `<Override PartName="/xl/comments${k}.xml" ContentType="${CT}.spreadsheetml.comments+xml"/>`).join("") +
     (o.tables ?? []).map((p) => `<Override PartName="/${p}" ContentType="${CT}.spreadsheetml.table+xml"/>`).join("") +
+    (o.drawings ?? []).map((p) => `<Override PartName="/${p}" ContentType="${CT}.drawing+xml"/>`).join("") +
     `<Override PartName="/xl/styles.xml" ContentType="${CT}.spreadsheetml.styles+xml"/>` +
     (sst ? `<Override PartName="/xl/sharedStrings.xml" ContentType="${CT}.spreadsheetml.sharedStrings+xml"/>` : "") +
     (hasCore ? "" : `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>`) +

@@ -4,8 +4,10 @@ import { ZipWriter } from "./zip.js";
 import { DEFAULT_FONT } from "./styles.js";
 import { escapeAttr } from "./xml.js";
 import {
-  REL, SHEET_DATA, SharedStrings, StyleTable, bookFiles, checkSheets, commentsXml, hyperlinkXml, notesVml, relsXml, rowsXml, sheetFrame, tableParts,
+  REL, SHEET_DATA, SharedStrings, StyleTable, bookFiles, checkSheets, commentsXml, drawingPart, hyperlinkXml, notesVml, relsXml, rowsXml, sheetFrame, tableParts,
 } from "./writer.js";
+import { MediaPool } from "./picture.js";
+import { relsPath } from "./carry.js";
 import { checkSheetTables } from "./table.js";
 import { decodeRange } from "./address.js";
 
@@ -43,6 +45,11 @@ interface Shared {
   tableNames: Set<string>;
   tableCount: { n: number };
   tablePaths: string[];
+  media: MediaPool;
+  /** Image parts already in the zip. */
+  mediaWritten: Set<string>;
+  drawingCount: { n: number };
+  drawingPaths: string[];
   definedNames(): Set<string>;
   committed(index: number, notes: boolean): void;
   fail(e: unknown): unknown;
@@ -127,6 +134,10 @@ export class WorkbookWriter {
           tableNames: new Set(),
           tableCount: { n: 0 },
           tablePaths: [],
+          media: new MediaPool(),
+          mediaWritten: new Set(),
+          drawingCount: { n: 0 },
+          drawingPaths: [],
           definedNames: () => new Set(wb.names.map((n) => n.name.toLowerCase())),
           committed: (i, notes) => {
             if (notes) this.#noteSheets.push(i + 1);
@@ -162,7 +173,7 @@ export class WorkbookWriter {
       const shared = this.#shared!;
       const sst = shared.sst?.list.length ? shared.sst : null;
       for (const n of shared.definedNames()) if (shared.tableNames.has(n)) throw new Error(`defined name "${n}" is also a table name`);
-      const files = bookFiles(wb, { sst: !!sst, noteSheets: this.#noteSheets, tables: shared.tablePaths });
+      const files = bookFiles(wb, { sst: !!sst, noteSheets: this.#noteSheets, tables: shared.tablePaths, drawings: shared.drawingPaths, mediaTypes: shared.media.types });
       files.push(["xl/styles.xml", shared.styles.toXml()]);
       if (sst) files.push(["xl/sharedStrings.xml", sst.toXml()]);
       for (const [name, xml] of files) await this.#zip.add(name, enc.encode(xml));
@@ -183,7 +194,7 @@ export class WorkbookWriter {
  * One sheet of a WorkbookWriter. Add rows with addRow(), or set cells on `sheet` as usual
  * (`s.sheet.cell("B7").style = …`) and call flush(). Rows are written in order: once a row is
  * written it cannot be changed. Column widths, frozen panes and column groups must be set before
- * the first row is written; merges, validations and links can be added any time before commit().
+ * the first row is written; merges, validations, links and pictures can be added any time before commit().
  */
 export class SheetWriter {
   readonly #ctx: Shared;
@@ -258,8 +269,9 @@ export class SheetWriter {
       const notes = this.#notes;
       const links = this.#links;
       checkSheetTables(ws, ctx.tableNames, ctx.definedNames());
+      const dp = drawingPart(ws, ctx.media, ctx.drawingCount);
       const { xml } = sheetFrame(ws, {
-        styles: ctx.styles, hyperlinks: this.#hyperlinks.join(""), links: links.length, notes: notes.length > 0, rowDepth: this.#rowDepth, tables: ws.tables.length,
+        styles: ctx.styles, hyperlinks: this.#hyperlinks.join(""), links: links.length, notes: notes.length > 0, rowDepth: this.#rowDepth, tables: ws.tables.length, drawing: !!dp,
       });
       const at = xml.indexOf(SHEET_DATA);
       if (xml.slice(0, at) !== this.#head)
@@ -281,6 +293,17 @@ export class SheetWriter {
       for (const [path, xml] of tp.files) {
         await ctx.zip.add(path, enc.encode(xml));
         ctx.tablePaths.push(path);
+      }
+      if (dp) {
+        rels.push(dp.rel(rels.length + 1));
+        await ctx.zip.add(dp.path, enc.encode(dp.out.xml));
+        await ctx.zip.add(relsPath(dp.path), enc.encode(relsXml(dp.out.rels)));
+        ctx.drawingPaths.push(dp.path);
+        for (const [path, data] of ctx.media.parts)
+          if (!ctx.mediaWritten.has(path)) {
+            ctx.mediaWritten.add(path);
+            await ctx.zip.add(path, data);
+          }
       }
       if (rels.length) await ctx.zip.add(`xl/worksheets/_rels/sheet${k}.xml.rels`, enc.encode(relsXml(rels)));
       ctx.committed(this.#index, notes.length > 0);

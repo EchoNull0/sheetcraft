@@ -4,7 +4,29 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 import { Workbook, WorkbookWriter, CellError, cfFill, read, write } from "../dist/src/index.js";
+import { crc32 } from "../dist/src/zip.js";
+
+/** A small solid-color PNG. */
+function png(w, h, rgb) {
+  const chunk = (type, data) => {
+    const out = new Uint8Array(12 + data.length);
+    const v = new DataView(out.buffer);
+    v.setUint32(0, data.length);
+    out.set(new TextEncoder().encode(type), 4);
+    out.set(data, 8);
+    v.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    return out;
+  };
+  const ihdr = new Uint8Array(13);
+  new DataView(ihdr.buffer).setUint32(0, w);
+  new DataView(ihdr.buffer).setUint32(4, h);
+  ihdr.set([8, 2, 0, 0, 0], 8);
+  const raw = new Uint8Array(h * (1 + 3 * w));
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set(rgb, y * (1 + 3 * w) + 1 + 3 * x);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", new Uint8Array())]);
+}
 
 const dir = mkdtempSync(join(tmpdir(), "sheetcraft-lo-"));
 const wb = new Workbook();
@@ -170,6 +192,9 @@ if (PY) {
   execFileSync(PY, ["-I", oracle, "rich", rich]);
   const rwb = await read(readFileSync(rich));
   rwb.sheet("Data").set("B2", 999);
+  // Our pictures next to the source's: one at a cell in the drawing with the chart, one over a range on a sheet without one.
+  rwb.sheet("Data").addPicture(new Uint8Array(png(12, 8, [20, 160, 60])), "K2", { name: "Green", description: "green box" });
+  rwb.sheet("Hidden").addPicture(new Uint8Array(png(6, 6, [20, 20, 160])), "B2:D6");
   const rt = join(dir, "rich.xlsx");
   writeFileSync(rt, await write(rwb));
   const lo = join(dir, "rich-lo");
@@ -179,7 +204,10 @@ if (PY) {
   const rchecks = [
     ["sheets", JSON.stringify(info.sheets) === JSON.stringify(["Data", "Other", "Hidden", "ChartSheet"])],
     ["Data chart", info.worksheets.Data?.charts.length === 1],
-    ["Data picture", info.worksheets.Data?.images.length === 1],
+    ["Data pictures", info.worksheets.Data?.images.length === 2],
+    ["Hidden picture", info.worksheets.Hidden?.images.length === 1],
+    ["our reader sees the pictures", loBack.sheet("Data")?.pictures.length === 2 && loBack.sheet("Hidden")?.pictures.length === 1],
+    ["picture cells", JSON.stringify(loBack.sheet("Data")?.pictures.map((p) => `${p.anchor.from?.row},${p.anchor.from?.col}`).sort()) === JSON.stringify(["2,11", "20,7"])],
     ["Other chart", info.worksheets.Other?.charts.length === 1],
     // LibreOffice saves a chartsheet as a worksheet holding the chart.
     ["chartsheet chart", (info.chartsheets[0]?.charts ?? info.worksheets.ChartSheet?.charts)?.length === 1],
@@ -191,7 +219,7 @@ if (PY) {
     console.error(JSON.stringify(info));
     process.exit(1);
   }
-  console.log("LibreOffice opened the round-tripped file with its charts");
+  console.log("LibreOffice opened the round-tripped file with its charts and pictures:", JSON.stringify(loBack.sheet("Data").pictures.map((p) => p.anchor)));
 }
 
 // Streamed file: inline strings (with rich text), data descriptors, ZIP64 records.

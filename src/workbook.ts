@@ -3,6 +3,7 @@ import { deepFreeze, type Color, type Font, type NamedStyle, type Style } from "
 import { palettes, resolveColor } from "./color.js";
 import type { ConditionalFormat } from "./cf.js";
 import { buildTable, type Table, type TableOptions } from "./table.js";
+import { buildPicture, type AddPictureOptions, type Picture } from "./picture.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -205,6 +206,11 @@ export class Worksheet {
   readonly conditionalFormats: ConditionalFormat[] = [];
   /** Tables (Insert ▸ Table), checked when the file is written. Add them with addTable(). */
   readonly tables: Table[] = [];
+  /**
+   * Pictures on the sheet, in drawing order (later ones on top). Add them with addPicture(). Charts
+   * and shapes in a file read are kept and written back around them.
+   */
+  readonly pictures: Picture[] = [];
   /** Hidden from the tab bar; "veryHidden" can only be shown again by a macro. Undefined means visible. */
   state?: "hidden" | "veryHidden";
 
@@ -294,6 +300,17 @@ export class Worksheet {
    */
   addTable(options: TableOptions): Table {
     return buildTable(this, options);
+  }
+
+  /**
+   * Place a picture (PNG, JPEG, GIF, BMP; others with { type }). At one cell ("B2") it keeps its
+   * size in pixels (its own, or { width, height }); over a range ("B2:E10") it fills the range
+   * and moves with it, as a picture Excel inserts. Returns the picture, whose anchor can be changed.
+   */
+  addPicture(data: Uint8Array, at: string, options: AddPictureOptions = {}): Picture {
+    const p = buildPicture(data, at, options, decodeRange);
+    this.pictures.push(p);
+    return p;
   }
 
   /** Remove the table with this name (case-insensitive); its cells stay. Returns whether one was removed. */

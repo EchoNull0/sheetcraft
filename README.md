@@ -123,6 +123,18 @@ ws.addTable({
 
 Excel insists that a header cell holds its column's name as text. With a header row, the names written are the header cells' text, so renaming a column means changing its header cell; a header cell that is empty or not text is an error when writing. Table names follow the rules of defined names and must be unique in the workbook, tables may not overlap each other or merged cells, and `ref` covers the header and totals rows. Cell formulas in the file use the long form of structured references: `Orders[[#This Row],[Qty]]` for what Excel shows as `[@Qty]`; `structuredRef("Orders", "Unit Price")` quotes a column name.
 
+### Pictures
+
+```ts
+import { readFileSync } from "node:fs";
+
+ws.addPicture(readFileSync("logo.png"), "B2");                        // its own size, top-left at B2
+ws.addPicture(readFileSync("photo.jpg"), "D2:H12", { description: "Team photo" });  // fills the range
+ws.addPicture(readFileSync("chart.png"), "J2", { width: 320, height: 200 });       // pixels
+```
+
+At one cell a picture keeps its size and moves with the cell; over a range it is stretched to fill it and moves with its top-left cell, as a picture Excel inserts. PNG, JPEG, GIF and BMP are recognised from their bytes, and their size read from the header; other formats (`emf`, `wmf`, `tiff`, `svg`, `webp`) need `{ type, width, height }`. Pictures read from a file are in `ws.pictures` with their bytes, format, name, alt text and `anchor`, which can be changed or removed: `{ type: "twoCell", from, to, editAs }`, `{ type: "oneCell", from, width, height }` or `{ type: "absolute", x, y, width, height }`. Corners are a cell (1-based) and an offset into it; offsets and sizes are in EMU (`EMU_PER_PIXEL` = 9525). Charts and shapes in the same drawing are kept, in their place among the pictures. A picture as read also keeps its cropping, effects and link while its bytes stay the same. Equal images are stored once.
+
 ### Large files
 
 `WorkbookWriter` writes rows out as you add them, so a sheet of a million rows needs little memory. The file comes out as a stream while it is being made:
@@ -146,7 +158,7 @@ await w.close();
 await saved;
 ```
 
-Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, conditional formats, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`. A table can be added, and its range grown, until the sheet is committed, but it must exist before its header row is written out: the column names are taken from the header cells as they go.
+Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links, notes and pictures work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, conditional formats, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`. A table can be added, and its range grown, until the sheet is committed, but it must exist before its header row is written out: the column names are taken from the header cells as they go.
 
 Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files past 4 GiB use ZIP64; if a single sheet can pass 4 GiB of XML (tens of millions of cells), pass `zip64: "always"`, since a streamed part has to say it is ZIP64 before its data. Any error stops the writer, and whoever reads `readable` gets it too.
 
@@ -165,7 +177,7 @@ for await (const row of book.rows("Data")) {
 }
 ```
 
-`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, conditional formats, data validation, tables and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
+`book.workbook` has the settings, named styles and defined names. Opening reads the shared strings and styles whole (one copy per distinct string), then each `rows()` pass parses its sheet as you go; breaking out of the loop stops reading. Merged cells, column settings, frozen panes, conditional formats, data validation, tables, pictures and links sit around the rows in the file, so they are put on `book.workbook.sheet(name)` once a pass has reached the end (links as cells holding just the link). A million rows of four columns read in about 3.5 seconds with under 100 MB of memory.
 
 ## Supported so far
 
@@ -181,15 +193,17 @@ Data validation: lists, whole and decimal numbers, dates, times, text length, cu
 
 Conditional formatting: every rule type of the file format, with its style, color scales, data bars and icon sets.
 
+Pictures: PNG, JPEG, GIF, BMP and other image formats, at a cell, over a range or at a position, with name and alt text.
+
 Tables: name, range, header and totals rows, column names, totals functions and labels, calculated columns, style and banding, filter buttons. Filter and sort settings, area styles and Excel extensions of a read table are kept while its range stays the same; a query table keeps its connection part.
 
-Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 
 Large files: streaming writer (`WorkbookWriter`) and reader (`WorkbookReader`), ZIP64 reading and writing.
 
-Planned: inserting pictures, and an exceljs-compatible layer.
+Planned: an exceljs-compatible layer.
 
 ## Development
 

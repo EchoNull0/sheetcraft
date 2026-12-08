@@ -3,7 +3,8 @@
 import { Cell, type CellValue, type RowInfo, type Workbook } from "./workbook.js";
 import { blobSource, bytesSource, entryChunks, readCentral, readEntry, type ByteSource, type ZipFileInfo } from "./zip.js";
 import { XmlParser, type XmlElement } from "./xml.js";
-import { relsFor } from "./carry.js";
+import { relType, relsFor, relsPath } from "./carry.js";
+import { drawingPaths, readPictures } from "./picture.js";
 import { tablePaths } from "./table.js";
 import {
   bookPartPaths, commentPaths, readBookInfo, readHyperlinks, readLayout, readNotes, readRow, sheetTables, workbookPath, worksheetPath,
@@ -177,6 +178,19 @@ export class WorkbookReader {
       if (e) tableFiles.set(p, await readEntry(this.src, e));
     }
     sheetTables(this.workbook, ws, doc, rels, { files: tableFiles, defaults: new Map(), overrides: new Map() }, tableFiles, false);
+    // Pictures: the drawing, its relationships, and the images they point at.
+    const drawFiles = new Map<string, Uint8Array>();
+    const load = async (p: string) => {
+      const e = this.entries.get(p);
+      if (e && !drawFiles.has(p)) drawFiles.set(p, await readEntry(this.src, e));
+    };
+    for (const p of drawingPaths(rels)) {
+      await load(p);
+      await load(relsPath(p));
+      for (const r of relsFor(drawFiles, p).values()) if (!r.external && relType(r.type) === "image") await load(r.target);
+    }
+    ws.pictures.length = 0;
+    ws.pictures.push(...readPictures(ws, doc, rels, { files: drawFiles, defaults: new Map(), overrides: new Map() }, (p) => drawFiles.get(p), false));
   }
 }
 

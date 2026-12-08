@@ -655,7 +655,88 @@ def make_tables(out):
     wb.save(out)
 
 
+def point_out(m):
+    p = {"row": m.row + 1, "col": m.col + 1}
+    if m.rowOff:
+        p["rowOffset"] = m.rowOff
+    if m.colOff:
+        p["colOffset"] = m.colOff
+    return p
+
+
+def anchor_out(a):
+    from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor, AbsoluteAnchor
+    if isinstance(a, TwoCellAnchor):
+        o = {"type": "twoCell", "from": point_out(a._from), "to": point_out(a.to)}
+        if a.editAs in ("oneCell", "absolute"):
+            o["editAs"] = a.editAs
+        return o
+    if isinstance(a, OneCellAnchor):
+        return {"type": "oneCell", "from": point_out(a._from), "width": a.ext.width, "height": a.ext.height}
+    if isinstance(a, AbsoluteAnchor):
+        return {"type": "absolute", "x": a.pos.x, "y": a.pos.y, "width": a.ext.width, "height": a.ext.height}
+    return {"type": str(type(a))}
+
+
+def pics_out(path):
+    """Per sheet: pictures (anchor, sha256 of the bytes, format) and the number of charts."""
+    import hashlib
+    wb = openpyxl.load_workbook(path)
+    out = {}
+    for ws in wb.worksheets:
+        pics = []
+        for im in ws._images:
+            pics.append({"anchor": anchor_out(im.anchor), "sha": hashlib.sha256(im._data()).hexdigest(), "format": im.format})
+        out[ws.title] = {"pictures": pics, "charts": len(ws._charts)}
+    print(json.dumps(out))
+
+
+def make_pics(out):
+    """Pictures with each kind of anchor, a chart between them, and the same image on two sheets."""
+    import io
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.drawing.image import Image
+    from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor, AbsoluteAnchor, AnchorMarker
+    from openpyxl.drawing.xdr import XDRPositiveSize2D, XDRPoint2D
+    from PIL import Image as PILImage
+
+    def img(fmt, size, color):
+        buf = io.BytesIO()
+        PILImage.new("RGB", size, color).save(buf, format=fmt)
+        buf.seek(0)
+        return Image(buf)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Pics"
+    for i in range(1, 6):
+        ws.append([i, i * i])
+    a = img("PNG", (10, 6), (200, 30, 30))
+    a.anchor = OneCellAnchor(_from=AnchorMarker(col=1, row=1, colOff=9525, rowOff=19050), ext=XDRPositiveSize2D(95250, 57150))
+    ws.add_image(a)
+    ch = BarChart()
+    ch.add_data(Reference(ws, min_col=2, min_row=1, max_row=5))
+    ws.add_chart(ch, "H2")
+    b = img("JPEG", (16, 12), (30, 120, 200))
+    b.anchor = TwoCellAnchor(editAs="oneCell", _from=AnchorMarker(col=2, row=9, colOff=0, rowOff=0), to=AnchorMarker(col=5, row=19, colOff=12700, rowOff=25400))
+    ws.add_image(b)
+    c = img("GIF", (5, 5), (0, 0, 0))
+    c.anchor = AbsoluteAnchor(pos=XDRPoint2D(x=914400, y=457200), ext=XDRPositiveSize2D(476250, 476250))
+    ws.add_image(c)
+    other = wb.create_sheet("Again")
+    d = img("PNG", (10, 6), (200, 30, 30))
+    d.anchor = "C3"
+    other.add_image(d)
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "pics":
+        pics_out(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "makepics":
+        make_pics(sys.argv[2])
+        sys.exit()
     if sys.argv[1] == "tables":
         tables_out(sys.argv[2])
         sys.exit()
