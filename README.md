@@ -110,7 +110,7 @@ await saved;
 
 Start reading `w.readable` before adding rows: writes wait for the reader, which keeps memory flat. `s.sheet` is an ordinary `Worksheet`, so styles, rich text, links and notes work as usual; call `s.flush()` after setting cells on it directly. Rows are written in order and cannot change once written (`addRow` writes earlier rows out every thousand rows). Merges, validations, links and `workbook.names` can be added until the end; `workbook.defaultFont`, `cellStyles` and `date1904` are fixed once the first sheet is added. Sheets are written one after another: `addSheet` finishes the sheet before it. Row groups that start after the first rows were written need `addSheet(name, { rowOutlineDepth })`.
 
-Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files and entries past 4 GiB use ZIP64. Any error stops the writer, and whoever reads `readable` gets it too.
+Text is stored inside each cell, so memory does not grow with the number of distinct strings; `new WorkbookWriter({ sharedStrings: true })` uses Excel's shared table instead (smaller files when text repeats). Files past 4 GiB use ZIP64; if a single sheet can pass 4 GiB of XML (tens of millions of cells), pass `zip64: "always"`, since a streamed part has to say it is ZIP64 before its data. Any error stops the writer, and whoever reads `readable` gets it too.
 
 ## Supported so far
 

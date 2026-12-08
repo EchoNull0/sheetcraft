@@ -13,7 +13,12 @@ export interface WorkbookWriterOptions {
    * distinct string stays in memory until close(). By default text is written inside each cell.
    */
   sharedStrings?: boolean;
-  /** "always" writes ZIP64 records even when the file is small; for testing other readers. */
+  /**
+   * "always" writes ZIP64 records for every part. Use it when one sheet can pass 4 GiB of XML
+   * (tens of millions of cells): a streamed part has to declare ZIP64 before its data, so with
+   * "auto" such a sheet ends with a record that strict readers may refuse. Files over 4 GiB in
+   * total are fine with "auto".
+   */
   zip64?: "auto" | "always";
 }
 

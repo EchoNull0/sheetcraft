@@ -75,20 +75,33 @@ interface Central {
   offset: number;
 }
 
-function localHeader(c: Omit<Central, "offset">): Uint8Array {
-  const local = new Uint8Array(30 + c.name.length);
+/**
+ * A local file header. With zip64, the sizes live in a ZIP64 extra field (0xFFFFFFFF in the
+ * header), which also tells readers that a data descriptor after the data has 8-byte sizes.
+ */
+function localHeader(c: Omit<Central, "offset">, zip64: boolean): Uint8Array {
+  const extra = zip64 ? 20 : 0;
+  const local = new Uint8Array(30 + c.name.length + extra);
   const lv = new DataView(local.buffer);
   lv.setUint32(0, 0x04034b50, true);
-  lv.setUint16(4, 20, true);
+  lv.setUint16(4, zip64 ? 45 : 20, true);
   lv.setUint16(6, c.flags, true);
   lv.setUint16(8, c.method, true);
   lv.setUint16(10, DOS_TIME, true);
   lv.setUint16(12, DOS_DATE, true);
   lv.setUint32(14, c.crc, true);
-  lv.setUint32(18, c.csize, true);
-  lv.setUint32(22, c.usize, true);
+  lv.setUint32(18, zip64 ? MAX32 : c.csize, true);
+  lv.setUint32(22, zip64 ? MAX32 : c.usize, true);
   lv.setUint16(26, c.name.length, true);
+  lv.setUint16(28, extra, true);
   local.set(c.name, 30);
+  if (zip64) {
+    const p = 30 + c.name.length;
+    lv.setUint16(p, 0x0001, true);
+    lv.setUint16(p + 2, 16, true);
+    lv.setBigUint64(p + 4, BigInt(c.usize), true);
+    lv.setBigUint64(p + 12, BigInt(c.csize), true);
+  }
   return local;
 }
 
@@ -103,7 +116,10 @@ export class ZipWriter {
   private done = false;
   constructor(
     private readonly sink: ByteSink,
-    /** Use ZIP64 records everywhere, even for small files (to test readers). */
+    /**
+     * Use ZIP64 records everywhere, even for small files. Needed for a streamed entry that may pass
+     * 4 GiB, since whether it is ZIP64 has to be said before its data.
+     */
     private readonly forceZip64 = false,
   ) {}
 
@@ -136,7 +152,7 @@ export class ZipWriter {
       }
       if (body.length >= MAX32 || data.length >= MAX32) throw new Error(`${name}: an entry of 4 GiB or more must be streamed`);
       const c: Central = { name: enc.encode(name), method, flags: 0x0800, crc, csize: body.length, usize: data.length, offset: this.offset };
-      await this.out(localHeader(c));
+      await this.out(localHeader(c, this.forceZip64));
       await this.out(body);
       this.central.push(c);
     } finally {
@@ -152,7 +168,7 @@ export class ZipWriter {
     this.claim();
     this.open = true;
     const c: Central = { name: enc.encode(name), method: 8, flags: 0x0808, crc: 0, csize: 0, usize: 0, offset: this.offset };
-    await this.out(localHeader(c));
+    await this.out(localHeader(c, this.forceZip64));
     const cs = new CompressionStream("deflate-raw");
     const w = cs.writable.getWriter();
     const r = cs.readable.getReader();
@@ -180,6 +196,8 @@ export class ZipWriter {
         closed = true;
         await w.close();
         await pump;
+        // 8-byte sizes when the local header said ZIP64, or (as Java's zip writer does) when they
+        // do not fit; readers that go by the central directory accept the latter, strict ones may not.
         const big = this.forceZip64 || c.csize >= MAX32 || c.usize >= MAX32;
         const dd = new Uint8Array(big ? 24 : 16);
         const dv = new DataView(dd.buffer);
