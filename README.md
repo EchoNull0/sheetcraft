@@ -47,6 +47,7 @@ ws.row(1).height = 30;                   // points
 ws.freeze = { rows: 1, cols: 0 };        // keep the header row in view
 ws.cell("A2").hyperlink = "https://example.com";
 ws.cell("A3").hyperlink = "#Summary!B2"; // a place in the workbook
+ws.cell("B2").note = { text: "Checked", author: "Ann" }; // hover note
 wb.names.push({ name: "Rate", ref: "0.08" }, { name: "Total", ref: "Sales!$B$2:$B$9" });
 ```
 
@@ -74,9 +75,11 @@ Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
 
 Layout: merged cells, column widths and hidden columns, row heights and hidden rows, frozen panes, hyperlinks (web, mail and inside the workbook), defined names (workbook and sheet scope).
 
+Notes (Excel's classic cell comments): text and author. Rich text inside a note is read as plain text.
+
 Data validation: lists, whole and decimal numbers, dates, times, text length, custom formulas, input and error messages. Reads the Excel 2010 form used for lists on another sheet.
 
-Planned: comments, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
+Planned: keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
 
 ## Development
 

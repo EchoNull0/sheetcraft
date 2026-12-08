@@ -27,6 +27,8 @@ export class Cell {
   hyperlink?: string;
   /** Text shown when hovering over the link. */
   hyperlinkTooltip?: string;
+  /** A note (Excel's classic cell comment), shown when hovering over the cell. */
+  note?: Note;
   constructor(
     readonly row: number,
     readonly col: number,
@@ -34,6 +36,15 @@ export class Cell {
   get address() {
     return encodeAddress(this.row, this.col);
   }
+}
+
+/**
+ * A cell note. Excel usually starts the text with "Author:" on its own line; that is part of `text`.
+ * Rich text inside a note is read as plain text.
+ */
+export interface Note {
+  text: string;
+  author?: string;
 }
 
 const key = (row: number, col: number) => row * 16385 + col;

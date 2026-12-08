@@ -1,4 +1,4 @@
-import { CellError, Workbook, type CellValue, type DataValidation, type DefinedName, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
+import { CellError, Workbook, type CellValue, type DataValidation, type DefinedName, type Note, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
 import { attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { readStyleSheet, type Style } from "./styles.js";
@@ -137,10 +137,11 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         if (style !== undefined) cell.style = style;
       }
     }
+    const rels = relsFor(files, rel.target);
+    readNotes(files, rels, ws);
     // hyperlinks come after sheetData; attach once cells exist
     const hl = kid(doc, "hyperlinks");
     if (hl) {
-      const rels = relsFor(files, rel.target);
       for (const h of kids(hl, "hyperlink")) {
         if (!h.attrs.ref) continue;
         const id = attr(h, "id");
@@ -171,6 +172,26 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     wb.names.push(n);
   }
   return wb;
+}
+
+/** Notes live in a comments part linked from the sheet; the VML drawing only says where the box sits. */
+function readNotes(files: Map<string, Uint8Array>, rels: Map<string, Rel>, ws: Worksheet) {
+  for (const r of rels.values()) {
+    if (r.external || relType(r.type) !== "comments" || !files.has(r.target)) continue;
+    const doc = parseXml(dec.decode(files.get(r.target)!));
+    const authorsEl = kid(doc, "authors");
+    const authors = authorsEl ? kids(authorsEl, "author").map((a) => unescapeOoxml(text(a))) : [];
+    const list = kid(doc, "commentList");
+    for (const c of list ? kids(list, "comment") : []) {
+      if (!c.attrs.ref) continue;
+      const t = kid(c, "text");
+      const note: Note = { text: t ? stringItem(t) : "" };
+      const author = authors[Number(c.attrs.authorId)];
+      if (author) note.author = author;
+      const { top: row, left: col } = decodeRange(c.attrs.ref);
+      ws.cell(row, col).note = note;
+    }
+  }
 }
 
 /** Column widths, frozen panes and merged cells. */

@@ -116,6 +116,8 @@ interface SheetOut {
   xml: string;
   /** External hyperlink targets, written to the sheet's .rels as rId1, rId2, … */
   links: string[];
+  /** Cells with notes; their comments part and VML drawing follow the links in the .rels. */
+  notes: Cell[];
 }
 
 const fmtNum = (n: number, what: string) => {
@@ -241,6 +243,7 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
     if (c.hyperlinkTooltip !== undefined) a += ` tooltip="${escapeAttr(c.hyperlinkTooltip)}"`;
     hyperlinks.push(`<hyperlink${a}/>`);
   }
+  const notes = ws.cells().filter((c) => c.note !== undefined);
   const dim = ws.dimension ?? "A1";
   const merges = ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "";
   const xml =
@@ -254,8 +257,59 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
       ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
       : "") +
     (hyperlinks.length ? `<hyperlinks>${hyperlinks.join("")}</hyperlinks>` : "") +
+    (notes.length ? `<legacyDrawing r:id="rId${links.length + 2}"/>` : "") +
     `</worksheet>`;
-  return { xml, links };
+  return { xml, links, notes };
+}
+
+function commentsXml(ws: Worksheet, notes: Cell[]): string {
+  const authors: string[] = [];
+  const items = notes.map((c) => {
+    const n = c.note!;
+    if (typeof n.text !== "string") throw new Error(`${ws.name}!${c.address}: note text must be a string`);
+    if (n.text.length > 32767) throw new Error(`${ws.name}!${c.address}: note longer than 32767 characters`);
+    const author = n.author ?? "";
+    let id = authors.indexOf(author);
+    if (id < 0) id = authors.push(author) - 1;
+    const space = /^\s|\s$|\n/.test(n.text) ? ' xml:space="preserve"' : "";
+    return `<comment ref="${c.address}" authorId="${id}"><text><t${space}>${escapeText(n.text)}</t></text></comment>`;
+  });
+  return (
+    HEAD +
+    `<comments xmlns="${NS_MAIN}"><authors>${authors.map((a) => `<author>${escapeText(a)}</author>`).join("")}</authors>` +
+    `<commentList>${items.join("")}</commentList></comments>`
+  );
+}
+
+/**
+ * The VML drawing Excel needs to show note boxes. Each sheet gets its own block of shape ids
+ * (1024 per block, block n+1 for sheet n) so ids never clash across sheets.
+ */
+function notesVml(sheetIndex: number, notes: Cell[]): string {
+  const block = sheetIndex + 1;
+  const shapes = notes.map((c, j) => {
+    const r0 = c.row - 1, c0 = c.col - 1;
+    // Anchor: left col, offset, top row, offset, right col, offset, bottom row, offset — a box to the right of the cell.
+    const top = Math.max(r0 - 1, 0);
+    const anchor = `${c0 + 1}, 15, ${top}, 10, ${c0 + 3}, 15, ${top + 4}, 4`;
+    return (
+      `<v:shape id="_x0000_s${block * 1024 + j + 1}" type="#_x0000_t202" ` +
+      `style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:${j + 1};visibility:hidden" ` +
+      `fillcolor="#ffffe1" o:insetmode="auto">` +
+      `<v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/>` +
+      `<v:textbox style="mso-direction-alt:auto"><div style="text-align:left"></div></v:textbox>` +
+      `<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>${anchor}</x:Anchor>` +
+      `<x:AutoFill>False</x:AutoFill><x:Row>${r0}</x:Row><x:Column>${c0}</x:Column></x:ClientData></v:shape>`
+    );
+  });
+  return (
+    `<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">` +
+    `<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="${block}"/></o:shapelayout>` +
+    `<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">` +
+    `<v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>` +
+    shapes.join("") +
+    `</xml>`
+  );
 }
 
 function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings, styles: StyleTable, date1904: boolean): string {
@@ -321,17 +375,20 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   const enc = new TextEncoder();
   const files: [string, string][] = [];
   const sheetFiles: [string, string][] = [];
+  const noteSheets: number[] = [];
   wb.sheets.forEach((ws, i) => {
-    const { xml, links } = sheetXml(ws, sst, styles, wb.date1904);
+    const { xml, links, notes } = sheetXml(ws, sst, styles, wb.date1904);
     sheetFiles.push([`xl/worksheets/sheet${i + 1}.xml`, xml]);
-    if (links.length)
-      sheetFiles.push([
-        `xl/worksheets/_rels/sheet${i + 1}.xml.rels`,
-        HEAD +
-          `<Relationships xmlns="${NS_PKG_REL}">` +
-          links.map((t, j) => `<Relationship Id="rId${j + 1}" Type="${REL}/hyperlink" Target="${escapeAttr(t)}" TargetMode="External"/>`).join("") +
-          `</Relationships>`,
-      ]);
+    const rels = links.map((t, j) => `<Relationship Id="rId${j + 1}" Type="${REL}/hyperlink" Target="${escapeAttr(t)}" TargetMode="External"/>`);
+    if (notes.length) {
+      noteSheets.push(i + 1);
+      rels.push(
+        `<Relationship Id="rId${links.length + 1}" Type="${REL}/comments" Target="../comments${i + 1}.xml"/>`,
+        `<Relationship Id="rId${links.length + 2}" Type="${REL}/vmlDrawing" Target="../drawings/vmlDrawing${i + 1}.vml"/>`,
+      );
+      sheetFiles.push([`xl/comments${i + 1}.xml`, commentsXml(ws, notes)], [`xl/drawings/vmlDrawing${i + 1}.vml`, notesVml(i, notes)]);
+    }
+    if (rels.length) sheetFiles.push([`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, HEAD + `<Relationships xmlns="${NS_PKG_REL}">` + rels.join("") + `</Relationships>`]);
   });
 
   const ct =
@@ -339,12 +396,16 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
     `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
     `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
     `<Default Extension="xml" ContentType="application/xml"/>` +
+    (noteSheets.length ? `<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>` : "") +
     `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
     wb.sheets
       .map(
         (_, i) =>
           `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
       )
+      .join("") +
+    noteSheets
+      .map((n) => `<Override PartName="/xl/comments${n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>`)
       .join("") +
     `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
     (sst.list.length

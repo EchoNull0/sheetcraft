@@ -12,6 +12,7 @@ from openpyxl.cell.cell import ERROR_CODES
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.comments import Comment
 from openpyxl.utils import get_column_letter
 from openpyxl.styles import Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
 
@@ -143,8 +144,11 @@ def layout_out(ws):
         if h.target and h.location:
             link += "#" + h.location
         links[row.coordinate] = drop_none({"link": link, "tooltip": h.tooltip})
+    # openpyxl turns an empty <author/> into the string "None"
+    notes = {c.coordinate: drop_none({"text": c.comment.text, "author": c.comment.author if c.comment.author not in ("", "None") else None})
+             for c in ws._cells.values() if c.comment is not None}
     return {"merges": sorted(str(r) for r in ws.merged_cells.ranges), "columns": cols, "rows": rows,
-            "freeze": ws.freeze_panes, "links": links,
+            "freeze": ws.freeze_panes, "links": links, "notes": notes,
             "validations": [validation_out(v) for v in ws.data_validations.dataValidation]}
 
 
@@ -200,6 +204,8 @@ def layout_in(ws, sh):
         else:
             h = Hyperlink(ref=ref, target=link, tooltip=info.get("tooltip"))
         ws[ref].hyperlink = h
+    for ref, n in sh.get("notes", {}).items():
+        ws[ref].comment = Comment(n["text"], n.get("author", ""))
     for v in sh.get("validations", []):
         dv = DataValidation(type=None if v["type"] == "any" else v["type"], operator=v.get("operator"),
                             formula1=v.get("formula1"), formula2=v.get("formula2"),

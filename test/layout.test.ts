@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Workbook, read, write, decodeAddress, encodeAddress, listFormula, type DataValidation, type DefinedName } from "../src/index.js";
+import { Workbook, read, write, decodeAddress, encodeAddress, listFormula, type DataValidation, type Note, type DefinedName } from "../src/index.js";
 import { readZip } from "../src/zip.js";
 
 const PY = process.env.SHEETCRAFT_PYTHON;
@@ -29,6 +29,7 @@ interface SheetSpec {
   freeze: string | null; // openpyxl's form: top-left unfrozen cell
   links: Record<string, { link: string; tooltip?: string }>;
   validations: DataValidation[];
+  notes: Record<string, Note>;
 }
 
 const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
@@ -69,6 +70,13 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
         { ref: "L2", type: "list", formula1: "$A$7:$A$10", hideDropDown: true },
         { ref: "M2", type: "time", operator: "greaterThan", formula1: "0.5" },
       ],
+      notes: {
+        B2: { text: "Ann:\nchecked & <ok>", author: "Ann" },
+        A1: { text: "  spaces kept  ", author: "Bob" },
+        Z30: { text: "note on an empty cell", author: "Ann" },
+        C3: { text: "no author" },
+        D4: { text: "한글 메모" },
+      },
     },
     {
       name: "Other sheet",
@@ -79,8 +87,9 @@ const SPEC: { sheets: SheetSpec[]; names: DefinedName[] } = {
       freeze: "A3",
       links: {},
       validations: [{ ref: "B1:B3", type: "list", formula1: "Layout!$A$7:$A$10" }],
+      notes: { A1: { text: "second sheet", author: "Cy" } },
     },
-    { name: "Cols", cells: [], merges: [], columns: {}, rows: {}, freeze: "C1", links: {}, validations: [] },
+    { name: "Cols", cells: [], merges: [], columns: {}, rows: {}, freeze: "C1", links: {}, validations: [], notes: {} },
   ],
   names: [
     { name: "Total", ref: "Layout!$B$2:$B$5" },
@@ -119,6 +128,7 @@ function build(): Workbook {
       if (l.tooltip) cell.hyperlinkTooltip = l.tooltip;
     }
     ws.validations.push(...sh.validations.map((v) => ({ ...v })));
+    for (const [ref, n] of Object.entries(sh.notes)) ws.cell(ref).note = { ...n };
   }
   wb.names.push(...SPEC.names.map((n) => ({ ...n })));
   return wb;
@@ -138,6 +148,9 @@ function checkWorkbook(wb: Workbook) {
     for (const c of ws.cells()) if (c.hyperlink) links[c.address] = c.hyperlinkTooltip ? { link: c.hyperlink, tooltip: c.hyperlinkTooltip } : { link: c.hyperlink };
     assert.deepEqual(links, sh.links, `${where} links`);
     assert.deepEqual(sortRefs(ws.validations), sortRefs(sh.validations), `${where} validations`);
+    const notes: Record<string, Note> = {};
+    for (const c of ws.cells()) if (c.note) notes[c.address] = c.note;
+    assert.deepEqual(notes, sh.notes, `${where} notes`);
   }
   const sortNames = (a: DefinedName[]) => [...a].sort((x, y) => (x.name + (x.sheet ?? "")).localeCompare(y.name + (y.sheet ?? "")));
   assert.deepEqual(sortNames(wb.names), sortNames(SPEC.names), "names");
@@ -205,6 +218,7 @@ test("openpyxl reads the layout we write", { skip }, async () => {
     assert.equal(got.freeze, sh.freeze, `${sh.name} freeze`);
     assert.deepEqual(got.links, sh.links, `${sh.name} links`);
     assert.deepEqual(sortRefs(got.validations), sortRefs(sh.validations), `${sh.name} validations`);
+    assert.deepEqual(got.notes, sh.notes, `${sh.name} notes`);
   }
   const key = (n: any) => n.name + (n.sheet ?? "");
   assert.deepEqual([...dump.names].sort((a, b) => key(a).localeCompare(key(b))), [...SPEC.names].sort((a, b) => key(a).localeCompare(key(b))));
@@ -277,4 +291,39 @@ test("we read the Excel 2010 extLst copy of data validations", async () => {
   assert.deepEqual((await read(patched)).sheet("S")!.validations, [
     { ref: "B2:B9 D1", type: "list", formula1: "Lists!$A$1:$A$3", allowBlank: true, showInputMessage: true, showErrorMessage: true },
   ]);
+});
+
+test("notes: each sheet gets its own comments part, drawing and shape id block", async () => {
+  const files = await readZip(await write(build()));
+  const td = new TextDecoder();
+  const get = (p: string) => td.decode(files.get(p)!);
+  assert.match(get("[Content_Types].xml"), /<Default Extension="vml"/);
+  assert.match(get("[Content_Types].xml"), /PartName="\/xl\/comments1.xml"[^>]*comments\+xml.*PartName="\/xl\/comments2.xml"/);
+  assert.ok(!files.has("xl/comments3.xml"), "sheet without notes has no comments part");
+  // External links take rId1-3 on sheet 1, so notes follow.
+  const rels = get("xl/worksheets/_rels/sheet1.xml.rels");
+  assert.match(rels, /Id="rId4" Type="[^"]*\/comments" Target="..\/comments1.xml"/);
+  assert.match(rels, /Id="rId5" Type="[^"]*\/vmlDrawing" Target="..\/drawings\/vmlDrawing1.vml"/);
+  assert.match(get("xl/worksheets/sheet1.xml"), /<legacyDrawing r:id="rId5"\/><\/worksheet>/);
+  assert.match(get("xl/worksheets/_rels/sheet2.xml.rels"), /Id="rId1" Type="[^"]*\/comments"/);
+  const vml1 = get("xl/drawings/vmlDrawing1.vml"), vml2 = get("xl/drawings/vmlDrawing2.vml");
+  assert.match(vml1, /<o:idmap v:ext="edit" data="1"\/>/);
+  assert.match(vml2, /<o:idmap v:ext="edit" data="2"\/>/);
+  assert.match(vml2, /id="_x0000_s2049"/);
+  assert.equal(vml1.match(/<v:shape /g)!.length, 5);
+  // Z30 is row 29, column 25 counting from 0.
+  assert.match(vml1, /<x:Row>29<\/x:Row><x:Column>25<\/x:Column>/);
+  // Excel and others may trim edge spaces unless told to keep them.
+  assert.match(get("xl/comments1.xml"), /<t xml:space="preserve">  spaces kept  <\/t>/);
+  // Authors are listed once each, "" for a note without one.
+  assert.match(get("xl/comments1.xml"), /<authors><author>Bob<\/author><author>Ann<\/author><author><\/author><\/authors>/);
+
+  // Text that looks like Excel's _xHHHH_ escape survives (openpyxl does not handle these, so only checked here).
+  const esc = new Workbook();
+  esc.addSheet().cell("A1").note = { text: "_x0041_ and tab\t", author: "_x0042_" };
+  assert.deepEqual((await read(await write(esc))).sheet(0)!.getCell("A1")!.note, { text: "_x0041_ and tab\t", author: "_x0042_" });
+
+  const wb = new Workbook();
+  wb.addSheet().cell("A1").note = { text: "x".repeat(32768) };
+  await assert.rejects(write(wb), /note longer than 32767/);
 });
