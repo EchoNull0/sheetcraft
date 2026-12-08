@@ -1,10 +1,11 @@
-import { CellError, type Cell, type CellValue, type TextRun, type ColumnInfo, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
+import { CellError, type Cell, type CellValue, type TextRun, type ColumnInfo, type DataValidation, type DefinedName, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange, type Range } from "./address.js";
 import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
 import { conditionalFormatsXml, dxfXml, readDxf, type CfStyle } from "./cf.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
 import { MediaPool, drawingXml, type DrawingOut } from "./picture.js";
+import { FILTER_DATABASE, autoFilterXml, checkAutoFilter, filterDatabaseRef } from "./filter.js";
 import { checkTables, columnNames, tableXml, type TableSource } from "./table.js";
 import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, runPropsXml, stableKey, type Font, type NamedStyle, type Style } from "./styles.js";
 import {
@@ -427,6 +428,7 @@ export function sheetFrame(
     ),
     cols: colsXml(ws),
     sheetData: `<sheetData>${SHEET_DATA}</sheetData>`,
+    autoFilter: ws.autoFilter ? (checkAutoFilter(ws.name, ws.autoFilter, ws.tables), autoFilterXml(ws.autoFilter, src?.ns ?? new Map())) : "",
     mergeCells: ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "",
     conditionalFormatting: conditionalFormatsXml(ws.name, ws.conditionalFormats, (s) => o.styles.dxfFor(s), (el) => serialize(el, src?.ns ?? new Map())),
     dataValidations: ws.validations.length
@@ -578,10 +580,52 @@ function cellXml(ws: Worksheet, c: Cell, sst: SharedStrings | null, styles: Styl
   throw new Error(`${ws.name}!${r}: unsupported value ${String(v)}`);
 }
 
+/**
+ * The names to write: wb.names, with each sheet's hidden _xlnm._FilterDatabase following its
+ * autoFilter (updated in place, added when missing, dropped when the sheet has no filter).
+ */
+function namesToWrite(wb: Workbook): DefinedName[] {
+  const filtered = new Map(wb.sheets.filter((s) => s.autoFilter).map((s) => [s.name.toLowerCase(), s]));
+  const done = new Set<string>();
+  const out: DefinedName[] = [];
+  for (const n of wb.names) {
+    if (n.name.toLowerCase() !== FILTER_DATABASE.toLowerCase() || n.sheet === undefined) {
+      out.push(n);
+      continue;
+    }
+    const k = n.sheet.toLowerCase();
+    const ws = filtered.get(k);
+    if (!ws || done.has(k)) continue;
+    done.add(k);
+    // The text read stays when it names the same range (openpyxl quotes every sheet name).
+    const ref = filterDatabaseRef(ws.name, ws.autoFilter!);
+    out.push(sameRef(n.ref, ref) ? n : { ...n, ref });
+  }
+  for (const [k, ws] of filtered) if (!done.has(k)) out.push({ name: FILTER_DATABASE, sheet: ws.name, hidden: true, ref: filterDatabaseRef(ws.name, ws.autoFilter!) });
+  return out;
+}
+
+/** Two "Sheet!$A$1:$B$2" references to the same cells, however the sheet name is quoted. */
+function sameRef(a: string, b: string): boolean {
+  const norm = (s: string) => {
+    const i = s.lastIndexOf("!");
+    if (i < 0) return s;
+    let sheet = s.slice(0, i).replace(/^=/, "");
+    if (sheet.startsWith("'") && sheet.endsWith("'")) sheet = sheet.slice(1, -1).replace(/''/g, "'");
+    try {
+      return `${sheet.toLowerCase()}!${encodeRange(decodeRange(s.slice(i + 1).replace(/\$/g, "")))}`;
+    } catch {
+      return s;
+    }
+  };
+  return norm(a) === norm(b);
+}
+
 function definedNamesXml(wb: Workbook): string {
-  if (!wb.names.length) return "";
+  const names = namesToWrite(wb);
+  if (!names.length) return "";
   const seen = new Set<string>();
-  const items = wb.names.map((n) => {
+  const items = names.map((n) => {
     if (!/^[\p{L}_\\][\p{L}\p{N}_.\\]*$/u.test(n.name) || /^[A-Za-z]{1,3}\d+$/.test(n.name) || /^[rRcC]$/.test(n.name))
       throw new Error(`bad defined name: "${n.name}"`);
     let a = ` name="${escapeAttr(n.name)}"`;

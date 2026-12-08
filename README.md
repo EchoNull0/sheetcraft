@@ -123,6 +123,23 @@ ws.addTable({
 
 Excel insists that a header cell holds its column's name as text. With a header row, the names written are the header cells' text, so renaming a column means changing its header cell; a header cell that is empty or not text is an error when writing. Table names follow the rules of defined names and must be unique in the workbook, tables may not overlap each other or merged cells, and `ref` covers the header and totals rows. Cell formulas in the file use the long form of structured references: `Orders[[#This Row],[Qty]]` for what Excel shows as `[@Qty]`; `structuredRef("Orders", "Unit Price")` quotes a column name.
 
+### Filters
+
+```ts
+ws.autoFilter = {
+  ref: "A1:D20", // the header row and the rows under it
+  columns: [
+    { colId: 0, criteria: { type: "values", values: ["pen", "ink"], blank: true } },
+    { colId: 1, criteria: { type: "custom", and: true, filters: [{ operator: "greaterThanOrEqual", val: "2" }, { operator: "lessThan", val: "9" }] } },
+    { colId: 2, criteria: { type: "top10", val: 5 } },
+    { colId: 3, hiddenButton: true },
+  ],
+};
+ws.row(4).hidden = true; // the rows the criteria leave out
+```
+
+`ws.autoFilter` is Data ▸ Filter: buttons on the header row and each column's criteria (`colId` counts from the range's first column, 0 = first). Criteria: `values` (the text shown in the cells, `blank` for empty ones, `dateGroups` such as `{ year: 2024, month: 3, grouping: "month" }`), `custom` (one or two comparisons, `*` and `?` wildcards), `top10` (`bottom`, `percent`) and `dynamic` (`aboveAverage`, `thisMonth`, `Q1`, …). Excel does not re-apply the criteria when it opens a file; the rows they hide are stored as hidden rows, so hide them yourself. Colour and icon filters and the sort state of a read file are kept (the sort state while the range stays the same). The hidden `_xlnm._FilterDatabase` name Excel keeps for each filtered sheet is written for you. A sheet's filter may not overlap a table, which has its own.
+
 ### Pictures
 
 ```ts
@@ -154,7 +171,7 @@ ws.getCell("C2").value = { formula: "A2*2", result: 2 };
 await wb.xlsx.writeFile("sales.xlsx");
 ```
 
-Covered: `Workbook` (`xlsx.readFile`, `writeFile`, `load`, `writeBuffer`, `read` and `write` on streams, `addWorksheet`, `getWorksheet`, `worksheets`, `eachSheet`, `removeWorksheet`), `Worksheet` (`getCell`, `getRow`, `getRows`, `findRow`, `addRow`, `addRows`, `eachRow`, `getSheetValues`, `columns`, `getColumn`, `rowCount` and the other counts, `mergeCells`, `unMergeCells`, `views` for frozen panes, `state`), `Row` and `Column` (`values`, `getCell`, `eachCell`, keys and headers, `height`, `width`, `hidden`, `outlineLevel`, styles), and `Cell` (every kind of value, `type`, `text`, `formula`, `result`, `hyperlink`, `note`, `isMerged`, `master`, `numFmt`, `font`, `fill`, `border`, `alignment`, `protection`, `style`, `dataValidation`, `name`, `names`, `addName`, `removeName`). Also data validation over ranges (`worksheet.dataValidations`), defined names (`workbook.definedNames`) images (`workbook.addImage`, `getImage`, `worksheet.addImage`, `getImages`) and tables (`worksheet.addTable`, `getTable`, `getTables`, `removeTable`; on a table `addRow`, `removeRows`, `addColumn`, `removeColumns`, `getColumn`, `ref`, `headerRow`, `totalsRow`, the style flags and `commit()`) and conditional formatting (`worksheet.addConditionalFormatting`, `removeConditionalFormatting`, `conditionalFormattings`). A style set on a row or column also goes to cells made in it later, as in exceljs.
+Covered: `Workbook` (`xlsx.readFile`, `writeFile`, `load`, `writeBuffer`, `read` and `write` on streams, `addWorksheet`, `getWorksheet`, `worksheets`, `eachSheet`, `removeWorksheet`), `Worksheet` (`getCell`, `getRow`, `getRows`, `findRow`, `addRow`, `addRows`, `eachRow`, `getSheetValues`, `columns`, `getColumn`, `rowCount` and the other counts, `mergeCells`, `unMergeCells`, `views` for frozen panes, `state`), `Row` and `Column` (`values`, `getCell`, `eachCell`, keys and headers, `height`, `width`, `hidden`, `outlineLevel`, styles), and `Cell` (every kind of value, `type`, `text`, `formula`, `result`, `hyperlink`, `note`, `isMerged`, `master`, `numFmt`, `font`, `fill`, `border`, `alignment`, `protection`, `style`, `dataValidation`, `name`, `names`, `addName`, `removeName`). Also data validation over ranges (`worksheet.dataValidations`), defined names (`workbook.definedNames`) images (`workbook.addImage`, `getImage`, `worksheet.addImage`, `getImages`) and tables (`worksheet.addTable`, `getTable`, `getTables`, `removeTable`; on a table `addRow`, `removeRows`, `addColumn`, `removeColumns`, `getColumn`, `ref`, `headerRow`, `totalsRow`, the style flags and `commit()`) and conditional formatting (`worksheet.addConditionalFormatting`, `removeConditionalFormatting`, `conditionalFormattings`) and `worksheet.autoFilter`. A style set on a row or column also goes to cells made in it later, as in exceljs.
 
 The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the same values, types, text, counts and styles, writes files that both libraries and openpyxl read the same, and each reads the other's file the same; CI checks this ([test/exceljs-parity.mjs](test/exceljs-parity.mjs)). Differences:
 
@@ -166,8 +183,9 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - Images: hyperlinks on images and background images are not supported yet; pictures placed by absolute position are kept but left out of `getImages()`. Read back, images with the same bytes share one id.
 - Tables: `stdDev` and `var` totals use Excel's `SUBTOTAL(107,…)` and `SUBTOTAL(110,…)`; exceljs writes 106 (product) and 107. A column's `style` goes on its cells only, as Excel has no place for it that exceljs writes correctly. A table with no filter buttons has no filter in the file, and a custom totals formula is written into the table, which exceljs leaves out. A table read from a file can be changed and committed (exceljs reads such a table without its rows): `commit()` stores the rows as the cells hold them, so cell edits are kept. `table.theme` gives the style name (exceljs gives undefined).
 - Conditional formatting: data bars are written in Excel 2007's form (a gradient bar; `gradient`, `border`, axis and negative-bar settings are not written), and icon sets that need Excel 2010's extension (`3Triangles`, `3Stars`, `5Boxes`, custom icons) are refused when writing; exceljs writes both into an extension. Blank and error rules are written as Excel writes them (exceljs gives them an operator Excel's schema does not allow, which openpyxl refuses to open). exceljs's default icon set name `3TrafficLights` is written as Excel's `3TrafficLights1`. A text rule's `text` is written and read back. Rules read from a file and left unchanged keep their Excel 2010 extension link; `conditionalFormattings` is written back to `worksheet.sheetcraft.conditionalFormats` before the file is written, so once you use it, change formatting through it.
+- `worksheet.autoFilter` takes exceljs's forms (`"A1:C1"`, `{ from: "A1", to: { row: 1, column: 3 } }`) and gives back what was set, or the range read. Criteria in a file read are kept while the range stays the same (exceljs drops them); set them with `worksheet.sheetcraft.autoFilter`. The hidden `_xlnm._FilterDatabase` name Excel keeps is written too, so exceljs reading the file finds it among its defined names.
 - exceljs makes rows for cells you only give a validation, and for image corners, so its `rowCount` can be larger.
-- Not there yet: `autoFilter`, page setup, inserting and removing rows (`spliceRows`, `insertRow`), and the streaming `stream.xlsx` classes. Document properties (`creator`, `created`, …) are accepted but not written. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+- Not there yet: page setup, inserting and removing rows (`spliceRows`, `insertRow`), and the streaming `stream.xlsx` classes. Document properties (`creator`, `created`, …) are accepted but not written. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
 
 ### Large files
 
@@ -231,9 +249,11 @@ Conditional formatting: every rule type of the file format, with its style, colo
 
 Pictures: PNG, JPEG, GIF, BMP and other image formats, at a cell, over a range or at a position, with name and alt text.
 
+Filters: `ws.autoFilter` with value, custom, top 10 and dynamic criteria, date groups and per-column buttons, and the hidden name Excel keeps for it.
+
 Tables: name, range, header and totals rows, column names, totals functions and labels, calculated columns, style and banding, filter buttons (each column's can be hidden: `hiddenButton`). Filter and sort settings, area styles and Excel extensions of a read table are kept while its range stays the same; a query table keeps its connection part.
 
-Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), colour and icon filters, the sort state, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
 

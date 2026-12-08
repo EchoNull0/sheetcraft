@@ -84,6 +84,7 @@ function build(lib, { strict = false } = {}) {
   third.getRow(5).values = { };
   third.getRow(6).values = [, "B6", , "D6"];
   third.unMergeCells("A1");
+  third.autoFilter = { from: { row: 1, column: 2 }, to: "D6" };
   // Extras: validation, names and images. Its row counts are not compared: exceljs makes rows for
   // the cells validations are set on and for image corners, and writes them empty.
   const ex = wb.addWorksheet("Extras");
@@ -169,6 +170,7 @@ function build(lib, { strict = false } = {}) {
   fm.addConditionalFormatting({ ref: "E1:E6", rules: [{ type: "dataBar", cfvo: [{ type: "min" }, { type: "max" }], color: { argb: "FF638EC6" } }] });
   fm.addConditionalFormatting({ ref: "F1:F2", rules: [{ type: "expression", formulae: ["F1>0"], style: {} }] });
   fm.removeConditionalFormatting((cf) => cf.ref !== "F1:F2");
+  fm.autoFilter = "A1:D1";
   return wb;
 }
 
@@ -246,7 +248,9 @@ const cfFix = (list) =>
 /** Everything the test looks at, as one comparable object. */
 function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
   const out = {};
-  out.names = wb.definedNames.model.map((n) => [n.name, [...n.ranges].sort()]).sort();
+  // Built-in names left out: exceljs reads the hidden _xlnm._FilterDatabase that sheetcraft writes
+  // for a filtered sheet (as Excel and openpyxl do) as one of its own names; sheetcraft does not.
+  out.names = wb.definedNames.model.filter((n) => !n.name.startsWith("_xlnm.")).map((n) => [n.name, [...n.ranges].sort()]).sort();
   out.sheets = wb.worksheets.map((w) => [w.name, w.state, w.id]);
   wb.eachSheet((ws, id) => {
     const p = (out[ws.name] = {});
@@ -272,10 +276,11 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
         note: c.note === undefined ? undefined : typeof c.note === "string" ? c.note : c.note.texts.map((t) => t.text).join(""),
         numFmt: c.numFmt === "General" ? undefined : c.numFmt,
         validation: json(c.dataValidation),
-        names: [...c.names].sort(),
+        names: c.names.filter((n) => !n.startsWith("_xlnm.")).sort(),
         style: styleFix({ font: c.font, fill: c.fill, border: c.border, alignment: c.alignment, protection: c.protection }),
       };
     }
+    p.autoFilter = json(ws.autoFilter);
     p.cf = cfFix(tidy(ws.conditionalFormattings) ?? []);
     p.images = ws.getImages().map((i) => [i.imageId, i.range.tl.model, i.range.br?.model, i.range.ext, i.range.editAs, wb.getImage(i.imageId).extension]);
     p.columns = ws.columns.map((c) => [c.number, c.letter, c.width, c.hidden]);
@@ -408,6 +413,16 @@ if (PY) {
   const plainTable = ({ filterRef, autoFilter, ...t }) => ({ ...t, columns: t.columns.map(({ hiddenButton, ...c }) => c) });
   compare("…and a table with no buttons has no filter at all", [to2.Tables.Plain.filterRef, to2.Tables.Plain.autoFilter], [undefined, false]);
   compare("…otherwise the same", plainTable(tt2.Tables.Plain), plainTable(to2.Tables.Plain));
+  const filters = (f) => {
+    const r = spawnSync(PY, ["-I", ORACLE, "filters", f], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  // exceljs writes no hidden _xlnm._FilterDatabase name; Excel keeps one per filtered sheet
+  const noNames = (d) => Object.fromEntries(Object.entries(d).map(([k, { names, ...v }]) => [k, v]));
+  const [ft, fo] = [filters(strictTheirs), filters(strictOurs)];
+  compare("openpyxl reads the autoFilters of both files the same", noNames(ft), noNames(fo));
+  compare("…and sheetcraft's file names each filter range", [fo.Third.names, fo.Formats.names], [{ _FilterDatabase: "Third!$B$1:$D$6" }, { _FilterDatabase: "Formats!$A$1:$D$1" }]);
   const pics = (f) => {
     const r = spawnSync(PY, ["-I", ORACLE, "pics", f], { encoding: "utf8" });
     if (r.status !== 0) throw new Error(r.stderr);

@@ -6,6 +6,7 @@ export { Workbook, Worksheet, Cell, CellError, listFormula, type Note, type Text
 export { encodeAddress, decodeAddress, encodeRange, decodeRange, colToName, nameToCol, type Range } from "./address.js";
 export type { Style, Font, Fill, PatternFill, GradientFill, GradientStop, PatternType, Border, BorderSide, BorderLineStyle, Alignment, Protection, Color, UnderlineStyle, NamedStyle } from "./styles.js";
 export { cfFill, type ConditionalFormat, type CfRule, type CfRuleType, type CfOperator, type CfStyle, type CfPatternFill, type CfValue, type ColorScale, type DataBar, type IconSet, type TimePeriod } from "./cf.js";
+export type { AutoFilter, FilterColumn, FilterCriteria, CustomFilter, CustomFilterOperator, DateGroup, DynamicFilterType } from "./filter.js";
 export { structuredRef, type Table, type TableColumn, type TableStyle, type TableOptions, type TotalsFunction } from "./table.js";
 export { EMU_PER_PIXEL, imageSize, type Picture, type PictureAnchor, type PicturePoint, type AddPictureOptions } from "./picture.js";
 export { WorkbookWriter, SheetWriter, type WorkbookWriterOptions, type SheetWriterOptions } from "./stream.js";

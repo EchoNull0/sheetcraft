@@ -164,9 +164,15 @@ export interface Column$Definition {
   style?: Style;
 }
 
+/** A corner of an autoFilter range: "A1" or { row, column }. */
+export type AutoFilterCorner = string | { row: number; column: number };
+/** exceljs's autoFilter: "A1:C1", or { from, to }. Only the range; criteria are kept from a file read. */
+export type AutoFilterValue = string | { from: AutoFilterCorner; to: AutoFilterCorner };
+
 export interface AddWorksheetOptions {
   state?: "visible" | "hidden" | "veryHidden";
   views?: WorksheetView[];
+  autoFilter?: AutoFilterValue | null;
   [other: string]: unknown;
 }
 
@@ -1209,6 +1215,26 @@ export class Worksheet {
     else this.cf.list = [];
   }
 
+  // ---- autoFilter
+
+  #autoFilter?: { value: AutoFilterValue | null | undefined };
+
+  /**
+   * The filter buttons' range, as exceljs: what was set (a string or { from, to }), or the range read
+   * ("A1:C10"); null on a new sheet, undefined on a sheet read without one. Filter criteria in a file
+   * read are kept while the range stays the same.
+   */
+  get autoFilter(): AutoFilterValue | null | undefined {
+    if (this.#autoFilter) return this.#autoFilter.value;
+    return this.sheetcraft.autoFilter?.ref;
+  }
+  set autoFilter(v: AutoFilterValue | null | undefined) {
+    this.#autoFilter = { value: v };
+    const ref = autoFilterRef(v);
+    if (ref === undefined) this.sheetcraft.autoFilter = undefined;
+    else if (this.sheetcraft.autoFilter?.ref !== ref) this.sheetcraft.autoFilter = { ref };
+  }
+
   /** Sheet views; the first one's frozen panes are kept (`{ state: "frozen", xSplit, ySplit }`). */
   get views(): WorksheetView[] {
     const f = this.sheetcraft.freeze;
@@ -1218,6 +1244,28 @@ export class Worksheet {
   set views(views: WorksheetView[]) {
     const v = views?.[0];
     this.sheetcraft.freeze = v?.state === "frozen" && (v.xSplit || v.ySplit) ? { rows: v.ySplit ?? 0, cols: v.xSplit ?? 0 } : undefined;
+  }
+}
+
+/** The range an exceljs autoFilter value stands for ("A1:C1"); undefined for none (as exceljs writes none). */
+function autoFilterRef(v: AutoFilterValue | null | undefined): string | undefined {
+  if (!v) return undefined;
+  const corner = (c: AutoFilterCorner | undefined) =>
+    typeof c === "string" ? c.replace(/\$/g, "") : c && c.row && c.column ? encodeAddress(c.row, c.column) : undefined;
+  if (typeof v === "string") {
+    const s = v.replace(/\$/g, "");
+    try {
+      return encodeRange(decodeRange(s));
+    } catch {
+      return s; // refused when writing
+    }
+  }
+  const a = corner(v.from), b = corner(v.to);
+  if (!a || !b) return undefined;
+  try {
+    return encodeRange(decodeRange(`${a}:${b}`));
+  } catch {
+    return `${a}:${b}`;
   }
 }
 
@@ -2516,6 +2564,7 @@ export class Workbook {
     const ws = this.#wrap(this.#core.addSheet(name ?? `sheet${this.#nextId}`));
     if (options.state) ws.state = options.state;
     if (options.views) ws.views = options.views;
+    ws.autoFilter = options.autoFilter ?? null;
     return ws;
   }
   /** A sheet by name, or by id (1, 2, … in the order they were added or read); the first sheet with no argument. */

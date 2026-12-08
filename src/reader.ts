@@ -9,6 +9,7 @@ import { palettes, readIndexedColors, readThemeColors, type Palette } from "./co
 import { readConditionalFormats, readDxf, type CfStyle } from "./cf.js";
 import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Pkg, type Rel } from "./carry.js";
 import { readTables } from "./table.js";
+import { readAutoFilter } from "./filter.js";
 import { readPictures } from "./picture.js";
 
 const dec = new TextDecoder();
@@ -357,6 +358,7 @@ export function readLayout(doc: XmlElement, ws: Worksheet, ctx: CellContext) {
   const mc = kid(doc, "mergeCells");
   for (const m of mc ? kids(mc, "mergeCell") : []) if (m.attrs.ref) ws.merges.push(encodeRange(decodeRange(m.attrs.ref)));
   ws.conditionalFormats.push(...readConditionalFormats(doc, ctx.dxfs));
+  ws.autoFilter = readAutoFilter(doc);
   readValidations(doc, ws);
 }
 

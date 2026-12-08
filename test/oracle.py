@@ -760,6 +760,132 @@ def make_array(out):
     wb.save(out)
 
 
+def filter_out(af):
+    o = {"ref": af.ref}
+    cols = []
+    for f in af.filterColumn:
+        c = {"colId": f.colId}
+        if f.hiddenButton:
+            c["hiddenButton"] = True
+        if f.showButton is not None and not f.showButton:
+            c["showButton"] = False
+        if f.filters is not None:
+            k = {"type": "values", "values": [x for x in f.filters.filter]}
+            if f.filters.blank:
+                k["blank"] = True
+            if f.filters.calendarType is not None:
+                k["calendarType"] = f.filters.calendarType
+            groups = []
+            for g in f.filters.dateGroupItem:
+                d = {"year": g.year}
+                for p in ("month", "day", "hour", "minute", "second"):
+                    if getattr(g, p) is not None:
+                        d[p] = getattr(g, p)
+                d["grouping"] = g.dateTimeGrouping
+                groups.append(d)
+            if groups:
+                k["dateGroups"] = groups
+            c["criteria"] = k
+        elif f.top10 is not None:
+            k = {"type": "top10"}
+            if f.top10.top is not None and not f.top10.top:
+                k["bottom"] = True
+            if f.top10.percent:
+                k["percent"] = True
+            k["val"] = f.top10.val
+            if f.top10.filterVal is not None:
+                k["filterVal"] = f.top10.filterVal
+            c["criteria"] = k
+        elif f.customFilters is not None:
+            k = {"type": "custom"}
+            if f.customFilters._and:
+                k["and"] = True
+            k["filters"] = []
+            for x in f.customFilters.customFilter:
+                e = {}
+                if x.operator not in (None, "equal"):
+                    e["operator"] = x.operator
+                e["val"] = x.val
+                k["filters"].append(e)
+            c["criteria"] = k
+        elif f.dynamicFilter is not None:
+            d = f.dynamicFilter
+            k = {"type": "dynamic", "dynamicType": d.type}
+            for p in ("val", "maxVal", "valIso", "maxValIso"):
+                v = getattr(d, p)
+                if v is not None:
+                    k[p] = v.isoformat() if hasattr(v, "isoformat") else v
+            c["criteria"] = k
+        if f.colorFilter is not None:
+            c["colorFilter"] = {"dxfId": f.colorFilter.dxfId, "cellColor": f.colorFilter.cellColor}
+        cols.append(c)
+    if cols:
+        o["columns"] = cols
+    if af.sortState is not None:
+        o["sortRef"] = af.sortState.ref
+    return o
+
+
+def filters_out(path):
+    # openpyxl drops _xlnm._FilterDatabase when reading; take it from workbook.xml.
+    import zipfile
+    import xml.etree.ElementTree as ET
+    wb = openpyxl.load_workbook(path)
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(path) as z:
+        root = ET.fromstring(z.read("xl/workbook.xml"))
+    fdb = {}
+    for d in root.findall("m:definedNames/m:definedName", ns):
+        if d.get("name") == "_xlnm._FilterDatabase" and d.get("localSheetId") is not None:
+            assert d.get("hidden") in ("1", "true"), d.get("hidden")
+            fdb[wb.worksheets[int(d.get("localSheetId"))].title] = d.text
+    out = {}
+    for ws in wb.worksheets:
+        o = {}
+        if ws.auto_filter is not None and ws.auto_filter.ref:
+            o["autoFilter"] = filter_out(ws.auto_filter)
+        if ws.title in fdb:
+            o["names"] = {"_FilterDatabase": fdb[ws.title]}
+        hidden = [r for r, d in ws.row_dimensions.items() if d.hidden]
+        if hidden:
+            o["hiddenRows"] = sorted(hidden)
+        out[ws.title] = o
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def make_filters(out):
+    from openpyxl.worksheet.filters import (AutoFilter, FilterColumn, Filters, DateGroupItem, Top10, CustomFilters,
+                                            CustomFilter, DynamicFilter, ColorFilter, SortState, SortCondition)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["Name", "Qty", "When", "Price", "Note", "Grade"])
+    for i in range(1, 9):
+        ws.append([f"item{i}", i, None, i * 1.5, "x" if i % 2 else None, "ABC"[i % 3]])
+    af = AutoFilter(ref="A1:F9")
+    af.filterColumn = [
+        FilterColumn(colId=0, filters=Filters(blank=True, filter=["item1", "item3", "a&b"])),
+        FilterColumn(colId=1, top10=Top10(top=False, percent=True, val=25, filterVal=2)),
+        FilterColumn(colId=2, filters=Filters(dateGroupItem=[DateGroupItem(year=2023, month=3, dateTimeGrouping="month"),
+                                                            DateGroupItem(year=2024, month=1, day=5, hour=14, dateTimeGrouping="hour")])),
+        FilterColumn(colId=3, customFilters=CustomFilters(_and=True, customFilter=[CustomFilter(operator="greaterThanOrEqual", val="2"),
+                                                                                   CustomFilter(operator="lessThan", val="9")])),
+        FilterColumn(colId=4, hiddenButton=True, dynamicFilter=DynamicFilter(type="aboveAverage", val=4.5)),
+        FilterColumn(colId=5, colorFilter=ColorFilter(dxfId=0, cellColor=True)),
+    ]
+    af.sortState = SortState(ref="A2:F9", sortCondition=[SortCondition(ref="B2:B9", descending=True)])
+    ws.auto_filter = af
+    for r in (3, 5):
+        ws.row_dimensions[r].hidden = True
+    ws2 = wb.create_sheet("Other sheet")
+    ws2.append(["a", "b"])
+    ws2.append([1, 2])
+    ws2.auto_filter.ref = "A1:B2"
+    ws2.auto_filter.add_filter_column(1, ["2"])
+    wb.create_sheet("None")
+    wb.save(out)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "translate":
         translate(sys.argv[2])
@@ -772,6 +898,12 @@ if __name__ == "__main__":
         sys.exit()
     if sys.argv[1] == "makepics":
         make_pics(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "filters":
+        filters_out(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "makefilters":
+        make_filters(sys.argv[2])
         sys.exit()
     if sys.argv[1] == "tables":
         tables_out(sys.argv[2])

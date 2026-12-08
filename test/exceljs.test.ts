@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import ExcelJS, { ValueType, Workbook } from "../src/exceljs.js";
-import { read } from "../src/index.js";
+import { read, type AutoFilter } from "../src/index.js";
 import { readZip, writeZip } from "../src/zip.js";
 
 test("default export has the classes exceljs code uses", () => {
@@ -519,4 +519,42 @@ test("conditional formatting: removing, replacing, and rules left as read keep t
   await untouched.xlsx.load(patched);
   const plain = new TextDecoder().decode((await readZip(await untouched.xlsx.writeBuffer())).get("xl/worksheets/sheet1.xml")!);
   assert.equal(plain.split(ext).length, 3);
+});
+
+test("autoFilter: exceljs's forms, and criteria read from a file kept while the range stays", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  assert.equal(ws.autoFilter, null);
+  for (let r = 1; r <= 4; r++) ws.getRow(r).values = [r, r * 2, r * 3];
+  ws.autoFilter = "A1:C1";
+  assert.equal(ws.autoFilter, "A1:C1");
+  assert.deepEqual(ws.sheetcraft.autoFilter, { ref: "A1:C1" });
+  ws.autoFilter = { from: { row: 1, column: 1 }, to: "$C$4" };
+  assert.deepEqual(ws.sheetcraft.autoFilter, { ref: "A1:C4" });
+  ws.autoFilter = { from: "A1", to: undefined as unknown as string };
+  assert.equal(ws.sheetcraft.autoFilter, undefined);
+  ws.autoFilter = null;
+  assert.equal(ws.sheetcraft.autoFilter, undefined);
+  assert.deepEqual(wb.addWorksheet("T", { autoFilter: "B2:C3" }).sheetcraft.autoFilter, { ref: "B2:C3" });
+  ws.autoFilter = "A1:C4";
+  (ws.sheetcraft.autoFilter as AutoFilter).columns = [{ colId: 1, criteria: { type: "values", values: ["4"] } }];
+
+  const back = new Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  const s = back.getWorksheet("S")!;
+  assert.equal(s.autoFilter, "A1:C4");
+  assert.equal(back.getWorksheet("T")!.autoFilter, "B2:C3");
+  // the same range keeps the criteria; another drops them
+  s.autoFilter = { from: "A1", to: "C4" };
+  assert.deepEqual(s.sheetcraft.autoFilter?.columns, [{ colId: 1, criteria: { type: "values", values: ["4"] } }]);
+  s.autoFilter = "A1:C3";
+  assert.deepEqual(s.sheetcraft.autoFilter, { ref: "A1:C3" });
+  // not exceljs's own names: the hidden _FilterDatabase stays out of definedNames
+  assert.deepEqual(back.definedNames.model, []);
+
+  const plainSheet = new Workbook();
+  plainSheet.addWorksheet("P").getCell("A1").value = 1;
+  const p2 = new Workbook();
+  await p2.xlsx.load(await plainSheet.xlsx.writeBuffer());
+  assert.equal(p2.getWorksheet("P")!.autoFilter, undefined);
 });

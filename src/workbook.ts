@@ -2,6 +2,7 @@ import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rang
 import { deepFreeze, type Color, type Font, type NamedStyle, type Style } from "./styles.js";
 import { palettes, resolveColor } from "./color.js";
 import type { ConditionalFormat } from "./cf.js";
+import type { AutoFilter } from "./filter.js";
 import { buildTable, type Table, type TableOptions } from "./table.js";
 import { buildPicture, type AddPictureOptions, type Picture } from "./picture.js";
 
@@ -212,6 +213,11 @@ export class Worksheet {
   readonly validations: DataValidation[] = [];
   /** Conditional formatting: rules over ranges, checked when the file is written. */
   readonly conditionalFormats: ConditionalFormat[] = [];
+  /**
+   * The sheet's filter buttons (Data ▸ Filter) and their criteria. Rows the criteria leave out are
+   * hidden through row(n).hidden; nothing here works that out.
+   */
+  autoFilter?: AutoFilter;
   /** Tables (Insert ▸ Table), checked when the file is written. Add them with addTable(). */
   readonly tables: Table[] = [];
   /**

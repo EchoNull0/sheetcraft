@@ -69,6 +69,8 @@ ws.conditionalFormats.push(
   { ref: "A4:C4", rules: [{ type: "expression", formulas: ["$B$4>0"], style: { font: { italic: true } } }] },
   { ref: "B2:B4", rules: [{ type: "dataBar", dataBar: { values: [{ type: "min" }, { type: "max" }], color: { rgb: "FF638EC6" } } }] },
 );
+// filter buttons with criteria every row passes (no effect on the CSV)
+ws.autoFilter = { ref: "A1:C4", columns: [{ colId: 1, criteria: { type: "custom", filters: [{ operator: "notEqual", val: "zzz" }] } }] };
 // notes (no effect on the CSV)
 ws.cell("A2").note = { text: "checked by Ann", author: "Ann" };
 ws.cell("D5").note = { text: "note on an empty cell" };
@@ -134,6 +136,8 @@ const checks = [
   ["expression rule", cfRules(back).some((r) => r.type === "expression" && r.formulas?.[0] === "$B$4>0" && r.style?.font?.italic === true)],
   ["data bar", cfRules(back).some((r) => r.type === "dataBar")],
   ["D5 note", back.getCell("D5")?.note?.text === "note on an empty cell"],
+  ["autoFilter range", back.autoFilter?.ref === "A1:C4"],
+  ["autoFilter criteria", JSON.stringify(back.autoFilter?.columns?.find((c) => c.colId === 1)?.criteria) === JSON.stringify({ type: "custom", filters: [{ operator: "notEqual", val: "zzz" }] })],
   ["name Total", wbBack.names.some((n) => n.name === "Total" && n.ref.replace(/'/g, "") === "Data!$A$2:$C$2")],
 ];
 for (const [name, pass] of checks) {
@@ -144,7 +148,7 @@ for (const [name, pass] of checks) {
 }
 if (!ok) {
   console.error("styles:", JSON.stringify(back.cells().slice(0, 3).map((c) => [c.address, c.style])));
-  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, a5: back.getCell("A5")?.richText, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), cf: back.conditionalFormats, e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
+  console.error("layout:", JSON.stringify({ merges: back.merges, cols: [...back.columns], rows: [...back.rows], freeze: back.freeze, names: wbBack.names, validations: back.validations, cellStyles: wbBack.cellStyles, a3: back.getCell("A3")?.styleName, a5: back.getCell("A5")?.richText, notes: back.cells().filter((c) => c.note).map((c) => [c.address, c.note]), cf: back.conditionalFormats, autoFilter: back.autoFilter, e1: back.getCell("E1")?.hyperlink, a7: [back.getCell("A7")?.hyperlink, back.getCell("A7")?.hyperlinkRange] }));
   process.exit(1);
 }
 console.log("LibreOffice read the file as expected");
