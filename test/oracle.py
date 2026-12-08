@@ -2,6 +2,8 @@
 
   oracle.py dump FILE         print every cell as JSON
   oracle.py make SPEC OUT     build an xlsx from a JSON spec with openpyxl
+  oracle.py rich OUT          build an xlsx with parts sheetcraft does not model (charts, pictures, …)
+  oracle.py inspect FILE      print those parts as JSON
 """
 import datetime as dt
 import json
@@ -284,8 +286,99 @@ def make(spec_path, out):
     wb.save(out)
 
 
+def rich(out):
+    """Charts, a picture, a table, conditional formatting, print settings, a hidden sheet, a chartsheet."""
+    import io
+    from openpyxl.chart import BarChart, LineChart, Reference
+    from openpyxl.drawing.image import Image
+    from openpyxl.formatting.rule import CellIsRule, ColorScaleRule
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    from PIL import Image as PILImage
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["Month", "Sales", "Cost"])
+    for i, m in enumerate(["Jan", "Feb", "Mar", "Apr"]):
+        ws.append([m, 100 + i * 10, 60 + i * 5])
+    ws["E1"] = "note"
+    ws.freeze_panes = "A2"
+    ws.sheet_properties.tabColor = "FF336699"
+    ws.sheet_view.zoomScale = 85
+    ws.sheet_view.showGridLines = False
+    t = Table(displayName="Sales", ref="A1:C5")
+    t.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+    ws.add_table(t)
+    ws.conditional_formatting.add("B2:B5", CellIsRule(operator="greaterThan", formula=["115"], fill=PatternFill("solid", bgColor="FFFFC7CE")))
+    ws.conditional_formatting.add("C2:C5", ColorScaleRule(start_type="min", start_color="FFF8696B", end_type="max", end_color="FF63BE7B"))
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.print_options.gridLines = True
+    ws.oddHeader.center.text = "Sales report"
+    ws.print_title_rows = "1:1"
+    ch = BarChart()
+    ch.title = "Sales"
+    ch.add_data(Reference(ws, min_col=2, min_row=1, max_row=5), titles_from_data=True)
+    ch.set_categories(Reference(ws, min_col=1, min_row=2, max_row=5))
+    ws.add_chart(ch, "G2")
+    buf = io.BytesIO()
+    PILImage.new("RGB", (8, 8), (200, 30, 30)).save(buf, format="PNG")
+    buf.seek(0)
+    ws.add_image(Image(buf), "G20")
+
+    other = wb.create_sheet("Other")
+    other["A1"] = "second"
+    other.auto_filter.ref = "A1:B3"
+    lc = LineChart()
+    lc.add_data(Reference(ws, min_col=3, min_row=1, max_row=5), titles_from_data=True)
+    other.add_chart(lc, "D2")
+    hid = wb.create_sheet("Hidden")
+    hid["A1"] = 1
+    hid.sheet_state = "hidden"
+    cs = wb.create_chartsheet("ChartSheet")
+    bc = BarChart()
+    bc.add_data(Reference(ws, min_col=2, min_row=1, max_row=5), titles_from_data=True)
+    cs.add_chart(bc)
+    wb.save(out)
+
+
+def inspect(path):
+    wb = openpyxl.load_workbook(path)
+    out = {"sheets": wb.sheetnames, "theme": wb.loaded_theme is not None, "chartsheets": [], "worksheets": {}}
+    for cs in wb.chartsheets:
+        out["chartsheets"].append({"name": cs.title, "charts": [type(c).__name__ for c in cs._charts]})
+    for ws in wb.worksheets:
+        cf = []
+        for rng in ws.conditional_formatting:
+            for r in rng.rules:
+                fill = r.dxf.fill.bgColor.rgb if r.dxf is not None and r.dxf.fill is not None else None
+                cf.append({"ref": str(rng.sqref), "type": r.type, "operator": r.operator, "formula": r.formula, "fill": fill})
+        out["worksheets"][ws.title] = {
+            "state": ws.sheet_state,
+            "charts": [[type(c).__name__, c.anchor._from.col, c.anchor._from.row] for c in ws._charts],
+            "images": [[i.width, i.height] for i in ws._images],
+            "tables": [[t.displayName, t.ref, t.tableStyleInfo.name if t.tableStyleInfo else None] for t in ws.tables.values()],
+            "cf": cf,
+            "autoFilter": ws.auto_filter.ref,
+            "orientation": ws.page_setup.orientation,
+            "fitToWidth": ws.page_setup.fitToWidth,
+            "gridLinesPrint": ws.print_options.gridLines,
+            "header": ws.oddHeader.center.text,
+            "tabColor": ws.sheet_properties.tabColor.rgb if ws.sheet_properties.tabColor is not None else None,
+            "zoom": ws.sheet_view.zoomScale,
+            "gridLines": ws.sheet_view.showGridLines,
+            "freeze": ws.freeze_panes,
+            "printTitles": ws.print_title_rows,
+        }
+    print(json.dumps(out, ensure_ascii=False, default=str))
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "dump":
         dump(sys.argv[2])
+    elif sys.argv[1] == "rich":
+        rich(sys.argv[2])
+    elif sys.argv[1] == "inspect":
+        inspect(sys.argv[2])
     else:
         make(sys.argv[2], sys.argv[3])

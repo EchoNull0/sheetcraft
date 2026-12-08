@@ -1,9 +1,20 @@
 import { CellError, type Cell, type DataValidation, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange } from "./address.js";
-import { escapeAttr, escapeText } from "./xml.js";
+import { escapeAttr, escapeText, kids, type XmlElement } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
-import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, type Style } from "./styles.js";
+import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, type Font, type Style } from "./styles.js";
+import {
+  BOOK_ORDER, PartCopier, RelMap, SHEET_ORDER, STYLE_ORDER, bookSources, carriedXml, escA, nsOf, relType, relative, rootAttrs, serialize, sheetSources,
+  type Carried, type SheetSource,
+} from "./carry.js";
+
+/** Our elements and kept ones, in schema order. Kept elements follow the slot they were read after. */
+function inOrder(order: string[], gen: Record<string, string>, kept: Map<number, string>): string {
+  let s = "";
+  order.forEach((name, i) => (s += (gen[name] ?? "") + (kept.get(i) ?? "")));
+  return s;
+}
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -35,7 +46,14 @@ class Pool {
 class StyleTable {
   /** custom numFmt code → id (≥164) */
   readonly custom = new Map<string, number>();
-  readonly fonts = new Pool([fontXml(DEFAULT_FONT)]);
+  readonly fonts: Pool;
+  constructor(
+    private readonly defaultFont: Font,
+    /** styles.xml of the file this workbook was read from: its conditional formats, table styles, … are kept. */
+    private readonly source?: { root: XmlElement; parts: Carried[] },
+  ) {
+    this.fonts = new Pool([fontXml(defaultFont)]);
+  }
   readonly fills = new Pool([fillXml({ type: "pattern", pattern: "none" }), fillXml({ type: "pattern", pattern: "gray125" })]);
   readonly borders = new Pool([borderXml({})]);
   /** cellXfs; xf 0 is the default (General, no style). */
@@ -56,7 +74,7 @@ class StyleTable {
 
   xfFor(code: string | undefined, style: Style | undefined): number {
     const nf = this.numFmtId(code);
-    const font = style?.font ? this.fonts.id(fontXml({ ...DEFAULT_FONT, ...style.font })) : 0;
+    const font = style?.font ? this.fonts.id(fontXml({ ...this.defaultFont, ...style.font })) : 0;
     const fill = style?.fill ? this.fills.id(fillXml(style.fill)) : 0;
     const border = style?.border ? this.borders.id(borderXml(style.border)) : 0;
     const inner = alignmentXml(style?.alignment) + protectionXml(style?.protection);
@@ -75,18 +93,18 @@ class StyleTable {
       .map(([code, id]) => `<numFmt numFmtId="${id}" formatCode="${escapeAttr(code)}"/>`)
       .join("");
     const list = (tag: string, p: Pool) => `<${tag} count="${p.list.length}">${p.list.join("")}</${tag}>`;
-    return (
-      HEAD +
-      `<styleSheet xmlns="${NS_MAIN}">` +
-      (this.custom.size ? `<numFmts count="${this.custom.size}">${numFmts}</numFmts>` : "") +
-      list("fonts", this.fonts) +
-      list("fills", this.fills) +
-      list("borders", this.borders) +
-      `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
-      list("cellXfs", this.xfs) +
-      `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
-      `</styleSheet>`
-    );
+    const gen: Record<string, string> = {
+      numFmts: this.custom.size ? `<numFmts count="${this.custom.size}">${numFmts}</numFmts>` : "",
+      fonts: list("fonts", this.fonts),
+      fills: list("fills", this.fills),
+      borders: list("borders", this.borders),
+      cellStyleXfs: `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`,
+      cellXfs: list("cellXfs", this.xfs),
+      cellStyles: `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>`,
+    };
+    const src = this.source;
+    const kept = src ? carriedXml(src.parts, nsOf(src.root)) : new Map<number, string>();
+    return HEAD + `<styleSheet xmlns="${NS_MAIN}"${src ? rootAttrs(src.root, []) : ""}>` + inOrder(STYLE_ORDER, gen, kept) + `</styleSheet>`;
   }
 }
 
@@ -114,6 +132,8 @@ class SharedStrings {
 
 interface SheetOut {
   xml: string;
+  /** Kept relationships of the source sheet, numbered after ours. */
+  kept?: RelMap;
   /** External hyperlink targets, written to the sheet's .rels as rId1, rId2, … */
   links: string[];
   /** Cells with notes; their comments part and VML drawing follow the links in the .rels. */
@@ -154,21 +174,39 @@ function colsXml(ws: Worksheet): string {
   return `<cols>${items.join("")}</cols>`;
 }
 
-function sheetViewsXml(ws: Worksheet): string {
+function sheetViewsXml(ws: Worksheet, src?: SheetSource): string {
   const f = ws.freeze;
-  if (!f || (!f.rows && !f.cols)) return "";
-  for (const [k, v] of Object.entries(f)) if (!Number.isInteger(v) || v < 0) throw new Error(`${ws.name}: bad freeze ${k}: ${v}`);
-  const pane = f.rows && f.cols ? "bottomRight" : f.rows ? "bottomLeft" : "topRight";
+  const frozen = !!f && !!(f.rows || f.cols);
+  const v = src?.view;
+  if (!v && !frozen) return "";
+  let inner = "";
+  if (frozen) {
+    for (const [k, n] of Object.entries(f!)) if (!Number.isInteger(n) || n < 0) throw new Error(`${ws.name}: bad freeze ${k}: ${n}`);
+    const pane = f!.rows && f!.cols ? "bottomRight" : f!.rows ? "bottomLeft" : "topRight";
+    let a = "";
+    if (f!.cols) a += ` xSplit="${f!.cols}"`;
+    if (f!.rows) a += ` ySplit="${f!.rows}"`;
+    const tl = encodeAddress(f!.rows + 1, f!.cols + 1);
+    inner = `<pane${a} topLeftCell="${tl}" activePane="${pane}" state="frozen"/><selection pane="${pane}" activeCell="${tl}" sqref="${tl}"/>`;
+  }
+  if (!v) return `<sheetViews><sheetView workbookViewId="0">${inner}</sheetView></sheetViews>`;
+  // Keep the source view's settings (zoom, gridlines, …). Its pane survives only if it was a split
+  // rather than a freeze and we are not freezing; otherwise only selections of the plain view stay.
+  const ns = src!.ns;
+  const srcPane = kids(v, "pane")[0];
+  const keepPane = !frozen && srcPane && !["frozen", "frozenSplit"].includes(srcPane.attrs.state ?? "split");
+  for (const c of kids(v)) {
+    if (c.name === "pane") {
+      if (keepPane) inner += serialize(c, ns);
+    } else if (c.name === "selection") {
+      if (!frozen && (keepPane || (c.attrs.pane ?? "topLeft") === "topLeft")) inner += serialize(c, ns);
+    } else inner += serialize(c, ns);
+  }
   let a = "";
-  if (f.cols) a += ` xSplit="${f.cols}"`;
-  if (f.rows) a += ` ySplit="${f.rows}"`;
-  const tl = encodeAddress(f.rows + 1, f.cols + 1);
-  return (
-    `<sheetViews><sheetView workbookViewId="0">` +
-    `<pane${a} topLeftCell="${tl}" activePane="${pane}" state="frozen"/>` +
-    `<selection pane="${pane}" activeCell="${tl}" sqref="${tl}"/>` +
-    `</sheetView></sheetViews>`
-  );
+  for (const k in v.attrs) a += ` ${k}="${escA(v.attrs[k])}"`;
+  const views = kids(src!.root, "sheetViews")[0];
+  const others = views ? kids(views, "sheetView").slice(1).map((o) => serialize(o, ns)).join("") : "";
+  return `<sheetViews>${inner ? `<sheetView${a}>${inner}</sheetView>` : `<sheetView${a}/>`}${others}</sheetViews>`;
 }
 
 const VALIDATION_TYPES = new Set(["any", "list", "whole", "decimal", "date", "time", "textLength", "custom"]);
@@ -250,22 +288,33 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
     hyperlinks.push(`<hyperlink${a}/>`);
   }
   const notes = ws.cells().filter((c) => c.note !== undefined);
-  const dim = ws.dimension ?? "A1";
-  const merges = ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "";
+  const src = sheetSources.get(ws);
+  const gen: Record<string, string> = {
+    dimension: `<dimension ref="${ws.dimension ?? "A1"}"/>`,
+    sheetViews: sheetViewsXml(ws, src),
+    cols: colsXml(ws),
+    sheetData: `<sheetData>${parts.join("")}</sheetData>`,
+    mergeCells: ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "",
+    dataValidations: ws.validations.length
+      ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
+      : "",
+    hyperlinks: hyperlinks.length ? `<hyperlinks>${hyperlinks.join("")}</hyperlinks>` : "",
+    legacyDrawing: notes.length ? `<legacyDrawing r:id="rId${links.length + 2}"/>` : "",
+  };
+  let kept: RelMap | undefined;
+  let keptXml = new Map<number, string>();
+  if (src) {
+    kept = new RelMap(src.pkg, src.rels, links.length + (notes.length ? 2 : 0) + 1);
+    // The source's VML drawing holds its note boxes; we draw ours. Without notes it may hold form controls: keep it.
+    const carried = src.carried.filter((c) => !(c.el.name === "legacyDrawing" && (notes.length || src.hadNotes)));
+    keptXml = carriedXml(carried, src.ns, kept.map);
+  }
   const xml =
     HEAD +
-    `<worksheet xmlns="${NS_MAIN}" xmlns:r="${NS_R}"><dimension ref="${dim}"/>` +
-    sheetViewsXml(ws) +
-    colsXml(ws) +
-    `<sheetData>${parts.join("")}</sheetData>` +
-    merges +
-    (ws.validations.length
-      ? `<dataValidations count="${ws.validations.length}">${ws.validations.map((v) => validationXml(ws, v)).join("")}</dataValidations>`
-      : "") +
-    (hyperlinks.length ? `<hyperlinks>${hyperlinks.join("")}</hyperlinks>` : "") +
-    (notes.length ? `<legacyDrawing r:id="rId${links.length + 2}"/>` : "") +
+    `<worksheet xmlns="${NS_MAIN}" xmlns:r="${NS_R}"${src ? rootAttrs(src.root) : ""}>` +
+    inOrder(SHEET_ORDER, gen, keptXml) +
     `</worksheet>`;
-  return { xml, links, notes };
+  return { xml, links, notes, kept };
 }
 
 function commentsXml(ws: Worksheet, notes: Cell[]): string {
@@ -374,17 +423,34 @@ function numStr(n: number): string {
   return Object.is(n, -0) ? "0" : String(n);
 }
 
+const CT = "application/vnd.openxmlformats-officedocument";
+/** Workbook relationships nothing in workbook.xml points at but that still belong to the file. */
+const KEEP_BOOK_RELS = new Set(["theme", "connections", "customXml"]);
+
 export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   if (wb.sheets.length === 0) throw new Error("a workbook needs at least one sheet");
+  if (wb.sheets.every((ws) => ws.state)) throw new Error("a workbook needs at least one visible sheet");
+  for (const ws of wb.sheets)
+    if (ws.state !== undefined && ws.state !== "hidden" && ws.state !== "veryHidden") throw new Error(`${ws.name}: bad state "${ws.state}"`);
+  const book = bookSources.get(wb);
   const sst = new SharedStrings();
-  const styles = new StyleTable();
+  const styles = new StyleTable(wb.defaultFont ?? DEFAULT_FONT, book?.styles);
   const enc = new TextEncoder();
   const files: [string, string][] = [];
   const sheetFiles: [string, string][] = [];
   const noteSheets: number[] = [];
+  const sheetKept: { path: string; kept: RelMap; rels: string[] }[] = [];
+  /** Chartsheets are copied as they were read. */
+  const chartsheets = new Map<number, SheetSource>();
   wb.sheets.forEach((ws, i) => {
-    const { xml, links, notes } = sheetXml(ws, sst, styles, wb.date1904);
-    sheetFiles.push([`xl/worksheets/sheet${i + 1}.xml`, xml]);
+    const src = sheetSources.get(ws);
+    if (src?.chartsheet) {
+      chartsheets.set(i, src);
+      return;
+    }
+    const path = `xl/worksheets/sheet${i + 1}.xml`;
+    const { xml, links, notes, kept } = sheetXml(ws, sst, styles, wb.date1904);
+    sheetFiles.push([path, xml]);
     const rels = links.map((t, j) => `<Relationship Id="rId${j + 1}" Type="${REL}/hyperlink" Target="${escapeAttr(t)}" TargetMode="External"/>`);
     if (notes.length) {
       noteSheets.push(i + 1);
@@ -394,78 +460,131 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       );
       sheetFiles.push([`xl/comments${i + 1}.xml`, commentsXml(ws, notes)], [`xl/drawings/vmlDrawing${i + 1}.vml`, notesVml(i, notes)]);
     }
-    if (rels.length) sheetFiles.push([`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, HEAD + `<Relationships xmlns="${NS_PKG_REL}">` + rels.join("") + `</Relationships>`]);
+    // Kept relationships are added once the parts they point at have been copied (below).
+    if (kept?.used.length) sheetKept.push({ path, kept, rels });
+    else if (rels.length) sheetFiles.push([`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, relsXml(rels)]);
   });
 
+  const n = wb.sheets.length;
+  const wbKept = book ? new RelMap(book.pkg, book.wbRels, n + 3) : undefined;
+  const keptBook = book ? carriedXml(book.carried.map((c) => (c.el.name === "bookViews" ? { ...c, el: fixBookViews(c.el, n) } : c)), book.ns, wbKept!.map) : new Map<number, string>();
+  if (book) for (const [id, r] of book.wbRels) if (!r.external && KEEP_BOOK_RELS.has(relType(r.type))) wbKept!.keep(id);
+  const rootKept = book ? new RelMap(book.pkg, book.rootRels, 3) : undefined;
+  let hasCore = false;
+  if (book)
+    for (const [id, r] of book.rootRels) {
+      const t = relType(r.type);
+      if (t === "officeDocument" || t === "extended-properties") continue;
+      if (t === "core-properties") hasCore = true;
+      rootKept!.keep(id);
+    }
+
+  // Everything we generate; copied parts must not land on these names.
+  const reserved = new Set(
+    ["[Content_Types].xml", "_rels/.rels", "docProps/app.xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml", "xl/sharedStrings.xml"]
+      .concat(hasCore ? [] : ["docProps/core.xml"])
+      .concat(sheetFiles.map(([p]) => p), sheetKept.map(({ path }) => path.replace("worksheets/", "worksheets/_rels/") + ".rels"))
+      .map((p) => p.toLowerCase()),
+  );
+  const copier = new PartCopier(reserved);
+  for (const { path, kept, rels } of sheetKept) sheetFiles.push([path.replace("worksheets/", "worksheets/_rels/") + ".rels", relsXml(rels.concat(copier.relsXml(path, kept)))]);
+  const chartPaths = new Map<number, string>();
+  for (const [i, src] of chartsheets) {
+    const out = copier.copy(src.pkg, src.chartsheet!);
+    if (out) chartPaths.set(i, out);
+  }
+  const wbRelsKept = wbKept ? copier.relsXml("xl/workbook.xml", wbKept) : [];
+  const rootRelsKept = rootKept ? copier.relsXml("", rootKept) : [];
+
+  const defaults = new Map([
+    ["rels", "application/vnd.openxmlformats-package.relationships+xml"],
+    ["xml", "application/xml"],
+  ]);
+  if (noteSheets.length) defaults.set("vml", `${CT}.vmlDrawing`);
+  const sheetOverrides = wb.sheets
+    .map((_, i) => (chartPaths.has(i) || chartsheets.has(i) ? "" : `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}.spreadsheetml.worksheet+xml"/>`))
+    .join("");
+  const copiedTypes = copier.contentTypes(defaults);
   const ct =
     HEAD +
     `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-    `<Default Extension="xml" ContentType="application/xml"/>` +
-    (noteSheets.length ? `<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>` : "") +
-    `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-    wb.sheets
-      .map(
-        (_, i) =>
-          `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
-      )
-      .join("") +
-    noteSheets
-      .map((n) => `<Override PartName="/xl/comments${n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>`)
-      .join("") +
-    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
-    (sst.list.length
-      ? `<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>`
-      : "") +
-    `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>` +
-    `<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>` +
+    [...defaults].map(([e, t]) => `<Default Extension="${escapeAttr(e)}" ContentType="${escapeAttr(t)}"/>`).join("") +
+    `<Override PartName="/xl/workbook.xml" ContentType="${CT}.spreadsheetml.sheet.main+xml"/>` +
+    sheetOverrides +
+    noteSheets.map((k) => `<Override PartName="/xl/comments${k}.xml" ContentType="${CT}.spreadsheetml.comments+xml"/>`).join("") +
+    `<Override PartName="/xl/styles.xml" ContentType="${CT}.spreadsheetml.styles+xml"/>` +
+    (sst.list.length ? `<Override PartName="/xl/sharedStrings.xml" ContentType="${CT}.spreadsheetml.sharedStrings+xml"/>` : "") +
+    (hasCore ? "" : `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>`) +
+    `<Override PartName="/docProps/app.xml" ContentType="${CT}.extended-properties+xml"/>` +
+    copiedTypes.replace(/<Default [^>]*>/g, "") +
     `</Types>`;
   files.push(["[Content_Types].xml", ct]);
   files.push([
     "_rels/.rels",
-    HEAD +
-      `<Relationships xmlns="${NS_PKG_REL}">` +
-      `<Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/>` +
-      `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>` +
-      `<Relationship Id="rId3" Type="${REL}/extended-properties" Target="docProps/app.xml"/>` +
-      `</Relationships>`,
+    relsXml([
+      `<Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/>`,
+      `<Relationship Id="rId2" Type="${REL}/extended-properties" Target="docProps/app.xml"/>`,
+      ...(hasCore ? [] : [`<Relationship Id="rId${3 + (rootKept?.used.length ?? 0)}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>`]),
+      ...rootRelsKept,
+    ]),
   ]);
-  files.push([
-    "docProps/core.xml",
-    HEAD +
-      `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>`,
-  ]);
+  if (!hasCore)
+    files.push([
+      "docProps/core.xml",
+      HEAD +
+        `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>`,
+    ]);
+  // app.xml lists sheet names; a copy from the source could disagree with the sheets we write, so it is always ours.
   files.push([
     "docProps/app.xml",
     HEAD +
       `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Microsoft Excel</Application></Properties>`,
   ]);
+  const sheetsXml =
+    `<sheets>` +
+    wb.sheets
+      .map((ws, i) => `<sheet name="${escapeAttr(ws.name)}" sheetId="${i + 1}"${ws.state ? ` state="${ws.state}"` : ""} r:id="rId${i + 1}"/>`)
+      .join("") +
+    `</sheets>`;
+  let pr = wb.date1904 ? ` date1904="1"` : "";
+  if (book?.workbookPr) for (const k in book.workbookPr.attrs) if (k !== "date1904") pr += ` ${k}="${escA(book.workbookPr.attrs[k])}"`;
   files.push([
     "xl/workbook.xml",
     HEAD +
-      `<workbook xmlns="${NS_MAIN}" xmlns:r="${NS_R}">` +
-      (wb.date1904 ? `<workbookPr date1904="1"/>` : "") +
-      `<sheets>` +
-      wb.sheets.map((ws, i) => `<sheet name="${escapeAttr(ws.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("") +
-      `</sheets>` +
-      definedNamesXml(wb) +
+      `<workbook xmlns="${NS_MAIN}" xmlns:r="${NS_R}"${book ? rootAttrs(book.root) : ""}>` +
+      inOrder(BOOK_ORDER, { workbookPr: pr ? `<workbookPr${pr}/>` : "", sheets: sheetsXml, definedNames: definedNamesXml(wb) }, keptBook) +
       `</workbook>`,
   ]);
-  const n = wb.sheets.length;
   files.push([
     "xl/_rels/workbook.xml.rels",
-    HEAD +
-      `<Relationships xmlns="${NS_PKG_REL}">` +
-      wb.sheets
-        .map((_, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`)
-        .join("") +
-      `<Relationship Id="rId${n + 1}" Type="${REL}/styles" Target="styles.xml"/>` +
-      (sst.list.length ? `<Relationship Id="rId${n + 2}" Type="${REL}/sharedStrings" Target="sharedStrings.xml"/>` : "") +
-      `</Relationships>`,
+    relsXml([
+      ...wb.sheets.map((_, i) =>
+        chartsheets.has(i)
+          ? `<Relationship Id="rId${i + 1}" Type="${REL}/chartsheet" Target="${escapeAttr(relative("xl/workbook.xml", chartPaths.get(i) ?? "chartsheets/missing.xml"))}"/>`
+          : `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`,
+      ),
+      `<Relationship Id="rId${n + 1}" Type="${REL}/styles" Target="styles.xml"/>`,
+      ...(sst.list.length ? [`<Relationship Id="rId${n + 2}" Type="${REL}/sharedStrings" Target="sharedStrings.xml"/>`] : []),
+      ...wbRelsKept,
+    ]),
   ]);
   files.push(...sheetFiles);
   files.push(["xl/styles.xml", styles.toXml()]);
   if (sst.list.length) files.push(["xl/sharedStrings.xml", sst.toXml()]);
   const entries: ZipEntry[] = files.map(([name, xml]) => ({ name, data: enc.encode(xml) }));
+  for (const [name, p] of copier.parts) entries.push({ name, data: p.data });
   return writeZip(entries);
+}
+
+const relsXml = (items: string[]) => HEAD + `<Relationships xmlns="${NS_PKG_REL}">${items.join("")}</Relationships>`;
+
+/** Sheet indexes in the source's workbook view must still point at a sheet. */
+function fixBookViews(el: XmlElement, n: number): XmlElement {
+  const children = el.children.map((c) => {
+    if (typeof c === "string" || c.name !== "workbookView") return c;
+    const attrs = { ...c.attrs };
+    for (const k of ["activeTab", "firstSheet"]) if (attrs[k] !== undefined && Number(attrs[k]) >= n) delete attrs[k];
+    return { ...c, attrs };
+  });
+  return { ...el, children };
 }

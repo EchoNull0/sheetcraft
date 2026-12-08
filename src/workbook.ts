@@ -1,5 +1,5 @@
 import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
-import type { Style } from "./styles.js";
+import type { Font, Style } from "./styles.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -143,6 +143,8 @@ export class Worksheet {
   freeze?: Freeze;
   /** Data validation rules, checked when the file is written. */
   readonly validations: DataValidation[] = [];
+  /** Hidden from the tab bar; "veryHidden" can only be shown again by a macro. Undefined means visible. */
+  state?: "hidden" | "veryHidden";
 
   constructor(public name: string) {
     validateSheetName(name);
@@ -298,6 +300,11 @@ export class Workbook {
   readonly names: DefinedName[] = [];
   /** Use the 1904 date system (old Mac Excel files). */
   date1904 = false;
+  /**
+   * The font cells use unless their style says otherwise. Read from the file; undefined means
+   * Calibri 11. When writing, a style's font is filled in from this one.
+   */
+  defaultFont?: Font;
 
   addSheet(name?: string): Worksheet {
     const n = name ?? `Sheet${this.sheets.length + 1}`;

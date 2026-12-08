@@ -35,7 +35,7 @@ ws.cell("A1").style = {
 };
 ```
 
-Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. A font you set is filled in from the default (Calibri 11), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
+Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. A font you set is filled in from the workbook's default font (`wb.defaultFont`, Calibri 11 unless the file says otherwise), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
 
 ### Layout
 
@@ -79,14 +79,18 @@ Notes (Excel's classic cell comments): text and author. Rich text inside a note 
 
 Data validation: lists, whole and decimal numbers, dates, times, text length, custom formulas, input and error messages. Reads the Excel 2010 form used for lists on another sheet.
 
-Planned: keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, pictures, tables, conditional formatting, autofilters, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, and a table's header row must keep its text. Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+
+Not kept yet: rich text in cells, threaded comments, form controls on a sheet that also has notes, outline levels of rows and columns, named cell styles.
+
+Planned: streaming for large files and an exceljs-compatible layer.
 
 ## Development
 
 ```sh
 npm install
 npm test
-# cross-check with openpyxl:
+# cross-check with openpyxl (and Pillow, for the round-trip fixture):
 SHEETCRAFT_PYTHON=/path/to/python-with-openpyxl npm test
 ```
 

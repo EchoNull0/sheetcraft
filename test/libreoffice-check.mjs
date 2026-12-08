@@ -98,3 +98,35 @@ if (!ok) {
   process.exit(1);
 }
 console.log("LibreOffice read the file as expected");
+
+// Lossless round trip: an openpyxl file with charts, a picture and a table, read and written by us,
+// must still open in LibreOffice with its charts and values.
+const PY = process.env.SHEETCRAFT_PYTHON;
+if (PY) {
+  const oracle = new URL("./oracle.py", import.meta.url).pathname;
+  const rich = join(dir, "rich-src.xlsx");
+  execFileSync(PY, ["-I", oracle, "rich", rich]);
+  const rwb = await read(readFileSync(rich));
+  rwb.sheet("Data").set("B2", 999);
+  const rt = join(dir, "rich.xlsx");
+  writeFileSync(rt, await write(rwb));
+  const lo = join(dir, "rich-lo");
+  execFileSync("soffice", ["--headless", "--convert-to", "xlsx", "--outdir", lo, rt], { stdio: "inherit" });
+  const info = JSON.parse(execFileSync(PY, ["-I", oracle, "inspect", join(lo, "rich.xlsx")], { encoding: "utf8" }));
+  const loBack = await read(readFileSync(join(lo, "rich.xlsx")));
+  const rchecks = [
+    ["sheets", JSON.stringify(info.sheets) === JSON.stringify(["Data", "Other", "Hidden", "ChartSheet"])],
+    ["Data chart", info.worksheets.Data?.charts.length === 1],
+    ["Data picture", info.worksheets.Data?.images.length === 1],
+    ["Other chart", info.worksheets.Other?.charts.length === 1],
+    ["chartsheet chart", info.chartsheets[0]?.charts.length === 1],
+    ["B2 edited", loBack.sheet("Data")?.get("B2") === 999],
+    ["Hidden still hidden", loBack.sheet("Hidden")?.state === "hidden"],
+  ];
+  for (const [name, pass] of rchecks) if (!pass) { ok = false; console.error(`round trip through LibreOffice: ${name} failed`); }
+  if (!ok) {
+    console.error(JSON.stringify(info));
+    process.exit(1);
+  }
+  console.log("LibreOffice opened the round-tripped file with its charts");
+}

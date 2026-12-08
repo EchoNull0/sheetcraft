@@ -214,6 +214,8 @@ export interface StyleSheet {
   xfStyle: (Style | undefined)[];
   xfFmt: (string | undefined)[];
   xfFmtId: number[];
+  /** Font 0, the workbook's default font. */
+  defaultFont?: Font;
 }
 
 export function readStyleSheet(st: XmlElement, builtin: Record<number, string>): StyleSheet {
@@ -224,6 +226,7 @@ export function readStyleSheet(st: XmlElement, builtin: Record<number, string>):
   const fills = kids(kid(st, "fills") ?? st, "fill").map(readFill);
   const borders = kids(kid(st, "borders") ?? st, "border").map(readBorder);
   const out: StyleSheet = { xfStyle: [], xfFmt: [], xfFmtId: [] };
+  if (fonts[0]?.name !== undefined && fonts[0].size !== undefined) out.defaultFont = deepFreeze(fonts[0]);
   const defaultFont = JSON.stringify(fonts[0] ?? {});
   const cellXfs = kid(st, "cellXfs");
   for (const xf of cellXfs ? kids(cellXfs, "xf") : []) {

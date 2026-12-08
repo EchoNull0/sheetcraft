@@ -4,43 +4,11 @@ import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
 import { readStyleSheet, type Style } from "./styles.js";
 import { decodeAddress, decodeRange, encodeRange } from "./address.js";
 import { readZip } from "./zip.js";
+import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor, type Rel } from "./carry.js";
 
 const dec = new TextDecoder();
 
-/** Resolve a relationship target against the folder of the part that owns it. */
-function resolve(base: string, target: string): string {
-  if (target.startsWith("/")) return target.slice(1);
-  const parts = base.split("/").slice(0, -1);
-  for (const seg of target.split("/")) {
-    if (seg === "..") parts.pop();
-    else if (seg !== ".") parts.push(seg);
-  }
-  return parts.join("/");
-}
-
-interface Rel {
-  type: string;
-  /** Package path for internal parts; the raw target (a URL) for external ones. */
-  target: string;
-  external: boolean;
-}
-
-function relsFor(files: Map<string, Uint8Array>, part: string): Map<string, Rel> {
-  const i = part.lastIndexOf("/");
-  const relPath = `${part.slice(0, i + 1)}_rels/${part.slice(i + 1)}.rels`;
-  const out = new Map<string, Rel>();
-  const data = files.get(relPath);
-  if (!data) return out;
-  for (const r of kids(parseXml(dec.decode(data)), "Relationship")) {
-    const external = r.attrs.TargetMode === "External";
-    out.set(r.attrs.Id, { type: r.attrs.Type, target: external ? r.attrs.Target : resolve(part, r.attrs.Target), external });
-  }
-  return out;
-}
-
 const bool = (v: string | undefined) => v === "1" || v === "true";
-
-const relType = (t: string) => t.slice(t.lastIndexOf("/") + 1);
 
 /** Text of a shared/inline string item: plain <t>, or rich-text runs <r><t>. Phonetic runs are skipped. */
 function stringItem(si: XmlElement): string {
@@ -54,6 +22,7 @@ function stringItem(si: XmlElement): string {
 
 export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
   const files = await readZip(buf);
+  const pkg = readPkg(files);
   const rootRels = relsFor(files, "");
   const wbPath = [...rootRels.values()].find((r) => relType(r.type) === "officeDocument")?.target;
   if (!wbPath || !files.has(wbPath)) throw new Error("not an xlsx file: no workbook part");
@@ -81,14 +50,20 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     xfFmt = sheet.xfFmt;
     xfStyle = sheet.xfStyle;
     sheet.xfFmt.forEach((code, i) => xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
+    if (sheet.defaultFont) wb.defaultFont = sheet.defaultFont;
   }
+  captureBook(wb, pkg, wbPath, wbXml, wbRels, rootRels, stylesPath);
 
   const sheetsEl = kid(wbXml, "sheets");
   for (const sh of sheetsEl ? kids(sheetsEl, "sheet") : []) {
     const rel = wbRels.get(attr(sh, "id") ?? "");
     const ws = wb.addSheet(sh.attrs.name);
-    if (!rel || rel.external || relType(rel.type) !== "worksheet" || !files.has(rel.target)) continue; // chartsheets etc.
+    if (sh.attrs.state === "hidden" || sh.attrs.state === "veryHidden") ws.state = sh.attrs.state;
+    if (rel && !rel.external && relType(rel.type) === "chartsheet" && files.has(rel.target)) captureChartsheet(ws, pkg, rel.target);
+    if (!rel || rel.external || relType(rel.type) !== "worksheet" || !files.has(rel.target)) continue;
     const doc = parseXml(dec.decode(files.get(rel.target)!));
+    const rels = relsFor(files, rel.target);
+    captureSheet(ws, pkg, doc, rels);
     readLayout(doc, ws);
     const data = kid(doc, "sheetData");
     if (!data) continue;
@@ -137,7 +112,6 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
         if (style !== undefined) cell.style = style;
       }
     }
-    const rels = relsFor(files, rel.target);
     readNotes(files, rels, ws);
     // hyperlinks come after sheetData; attach once cells exist
     const hl = kid(doc, "hyperlinks");
