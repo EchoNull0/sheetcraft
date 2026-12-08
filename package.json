@@ -22,5 +22,23 @@
     "@types/node": "^22.20.7",
     "typescript": "^5.9.3"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "author": "EchoNull (https://www.npmjs.com/~echonull)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EchoNull0/sheetcraft.git"
+  },
+  "homepage": "https://github.com/EchoNull0/sheetcraft#readme",
+  "bugs": {
+    "url": "https://github.com/EchoNull0/sheetcraft/issues"
+  },
+  "keywords": [
+    "xlsx",
+    "excel",
+    "spreadsheet",
+    "exceljs",
+    "openxml",
+    "ooxml",
+    "typescript"
+  ]
 }
