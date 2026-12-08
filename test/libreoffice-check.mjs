@@ -37,9 +37,9 @@ const expected = [
   "TRUE,FALSE,#N/A",
   "2024-02-29 13:05:07,12.50%,-6",
 ];
-// E1 holds the link text; the CSV rows gain a trailing column from it.
-expected[0] += ",link";
-for (let i = 1; i < expected.length; i++) expected[i] += ",";
+// E1 holds the link text, so every CSV row now runs to column E (D stays empty).
+expected[0] += ",,link";
+for (let i = 1; i < expected.length; i++) expected[i] += ",,";
 let ok = true;
 expected.forEach((line, i) => {
   if (csv[i] !== line) {
