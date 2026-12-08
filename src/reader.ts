@@ -1,6 +1,7 @@
 import { CellError, Workbook, type CellValue } from "./workbook.js";
 import { attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
+import { readStyleSheet, type Style } from "./styles.js";
 import { decodeAddress } from "./address.js";
 import { readZip } from "./zip.js";
 
@@ -61,23 +62,16 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
     for (const si of kids(parseXml(dec.decode(files.get(sstPath)!)), "si")) sst.push(stringItem(si));
   }
 
-  // styles: xf index → number format code
-  const xfFmt: (string | undefined)[] = [];
+  // styles: xf index → number format code and style
+  let xfFmt: (string | undefined)[] = [];
+  let xfStyle: (Style | undefined)[] = [];
   const xfDate: boolean[] = [];
   const stylesPath = [...wbRels.values()].find((r) => relType(r.type) === "styles")?.target;
   if (stylesPath && files.has(stylesPath)) {
-    const st = parseXml(dec.decode(files.get(stylesPath)!));
-    const custom = new Map<number, string>();
-    const nf = kid(st, "numFmts");
-    if (nf) for (const f of kids(nf, "numFmt")) custom.set(Number(f.attrs.numFmtId), f.attrs.formatCode);
-    const cellXfs = kid(st, "cellXfs");
-    if (cellXfs)
-      for (const xf of kids(cellXfs, "xf")) {
-        const id = Number(xf.attrs.numFmtId ?? 0);
-        const code = custom.get(id) ?? BUILTIN_NUMFMTS[id];
-        xfFmt.push(code === "General" ? undefined : code);
-        xfDate.push(code !== undefined ? isDateFormat(code, id) : false);
-      }
+    const sheet = readStyleSheet(parseXml(dec.decode(files.get(stylesPath)!)), BUILTIN_NUMFMTS);
+    xfFmt = sheet.xfFmt;
+    xfStyle = sheet.xfStyle;
+    sheet.xfFmt.forEach((code, i) => xfDate.push(code !== undefined ? isDateFormat(code, sheet.xfFmtId[i]) : false));
   }
 
   const sheetsEl = kid(wbXml, "sheets");
@@ -117,12 +111,14 @@ export async function readWorkbook(buf: Uint8Array): Promise<Workbook> {
           value = xfDate[s] ? serialToDate(n, wb.date1904) : n;
         }
         const fmt = xfFmt[s];
+        const style = xfStyle[s];
         const formula = fEl && text(fEl) !== "" ? text(fEl) : undefined;
-        if (value === null && formula === undefined && fmt === undefined) continue;
+        if (value === null && formula === undefined && fmt === undefined && style === undefined) continue;
         const cell = ws.cell(rowNum, colNum);
         cell.value = value;
         if (formula !== undefined) cell.formula = formula;
         if (fmt !== undefined) cell.numFmt = fmt;
+        if (style !== undefined) cell.style = style;
       }
     }
   }

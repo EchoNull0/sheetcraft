@@ -1,4 +1,5 @@
 import { decodeAddress, encodeAddress } from "./address.js";
+import type { Style } from "./styles.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -16,6 +17,12 @@ export class Cell {
   formula?: string;
   /** Number format code, e.g. "0.00%" or "yyyy-mm-dd". Undefined means General. */
   numFmt?: string;
+  /**
+   * Font, fill, border, alignment and protection. Styles read from a file are frozen and may be
+   * shared by many cells; assign a new object to change one:
+   * `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
+   */
+  style?: Style;
   constructor(
     readonly row: number,
     readonly col: number,

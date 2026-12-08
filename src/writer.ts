@@ -2,6 +2,7 @@ import { CellError, type Workbook, type Worksheet } from "./workbook.js";
 import { escapeAttr, escapeText } from "./xml.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
 import { writeZip, type ZipEntry } from "./zip.js";
+import { DEFAULT_FONT, alignmentXml, borderXml, fillXml, fontXml, protectionXml, type Style } from "./styles.js";
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -12,13 +13,34 @@ const HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
 const DATE_FMT = "yyyy-mm-dd";
 const DATETIME_FMT = "yyyy-mm-dd hh:mm:ss";
 
+/** Deduplicating list of XML fragments; index = id. */
+class Pool {
+  readonly index = new Map<string, number>();
+  readonly list: string[] = [];
+  constructor(initial: string[]) {
+    for (const x of initial) this.id(x);
+  }
+  id(xml: string): number {
+    let i = this.index.get(xml);
+    if (i === undefined) {
+      i = this.list.length;
+      this.list.push(xml);
+      this.index.set(xml, i);
+    }
+    return i;
+  }
+}
+
 class StyleTable {
   /** custom numFmt code → id (≥164) */
   readonly custom = new Map<string, number>();
-  /** numFmtId → xf index; xf 0 is the default (General). */
-  readonly xfs = new Map<number, number>([[0, 0]]);
+  readonly fonts = new Pool([fontXml(DEFAULT_FONT)]);
+  readonly fills = new Pool([fillXml({ type: "pattern", pattern: "none" }), fillXml({ type: "pattern", pattern: "gray125" })]);
+  readonly borders = new Pool([borderXml({})]);
+  /** cellXfs; xf 0 is the default (General, no style). */
+  readonly xfs = new Pool([`<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`]);
 
-  xfFor(code: string | undefined): number {
+  private numFmtId(code: string | undefined): number {
     if (code === undefined || code === "General") return 0;
     let id = builtinId(code);
     if (id === undefined) {
@@ -28,30 +50,39 @@ class StyleTable {
         this.custom.set(code, id);
       }
     }
-    let xf = this.xfs.get(id);
-    if (xf === undefined) {
-      xf = this.xfs.size;
-      this.xfs.set(id, xf);
-    }
-    return xf;
+    return id;
+  }
+
+  xfFor(code: string | undefined, style: Style | undefined): number {
+    const nf = this.numFmtId(code);
+    const font = style?.font ? this.fonts.id(fontXml({ ...DEFAULT_FONT, ...style.font })) : 0;
+    const fill = style?.fill ? this.fills.id(fillXml(style.fill)) : 0;
+    const border = style?.border ? this.borders.id(borderXml(style.border)) : 0;
+    const inner = alignmentXml(style?.alignment) + protectionXml(style?.protection);
+    let a = ` numFmtId="${nf}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"`;
+    if (nf) a += ` applyNumberFormat="1"`;
+    if (font) a += ` applyFont="1"`;
+    if (fill) a += ` applyFill="1"`;
+    if (border) a += ` applyBorder="1"`;
+    if (inner.includes("<alignment")) a += ` applyAlignment="1"`;
+    if (inner.includes("<protection")) a += ` applyProtection="1"`;
+    return this.xfs.id(inner ? `<xf${a}>${inner}</xf>` : `<xf${a}/>`);
   }
 
   toXml(): string {
     const numFmts = [...this.custom]
       .map(([code, id]) => `<numFmt numFmtId="${id}" formatCode="${escapeAttr(code)}"/>`)
       .join("");
-    const xfs = [...this.xfs.keys()]
-      .map((id) => `<xf numFmtId="${id}" fontId="0" fillId="0" borderId="0" xfId="0"${id ? ' applyNumberFormat="1"' : ""}/>`)
-      .join("");
+    const list = (tag: string, p: Pool) => `<${tag} count="${p.list.length}">${p.list.join("")}</${tag}>`;
     return (
       HEAD +
       `<styleSheet xmlns="${NS_MAIN}">` +
       (this.custom.size ? `<numFmts count="${this.custom.size}">${numFmts}</numFmts>` : "") +
-      `<fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>` +
-      `<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>` +
-      `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>` +
+      list("fonts", this.fonts) +
+      list("fills", this.fills) +
+      list("borders", this.borders) +
       `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
-      `<cellXfs count="${this.xfs.size}">${xfs}</cellXfs>` +
+      list("cellXfs", this.xfs) +
       `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
       `</styleSheet>`
     );
@@ -84,7 +115,7 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
   const parts: string[] = [];
   let curRow = 0;
   for (const c of ws.cells()) {
-    if (c.value === null && c.formula === undefined && c.numFmt === undefined) continue;
+    if (c.value === null && c.formula === undefined && c.numFmt === undefined && c.style === undefined) continue;
     if (c.row !== curRow) {
       if (curRow) parts.push("</row>");
       parts.push(`<row r="${c.row}">`);
@@ -95,7 +126,7 @@ function sheetXml(ws: Worksheet, sst: SharedStrings, styles: StyleTable, date190
     if (v instanceof Date && fmt === undefined) {
       fmt = v.getTime() % 86400000 === 0 ? DATE_FMT : DATETIME_FMT;
     }
-    const s = styles.xfFor(fmt);
+    const s = styles.xfFor(fmt, c.style);
     const sAttr = s ? ` s="${s}"` : "";
     const f = c.formula !== undefined ? `<f>${escapeText(c.formula)}</f>` : "";
     const r = c.address;

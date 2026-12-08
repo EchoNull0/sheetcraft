@@ -24,11 +24,26 @@ const again = await read(bytes);
 again.sheet("Sales")!.get("B2");        // 3
 ```
 
+### Styles
+
+```ts
+ws.cell("A1").style = {
+  font: { bold: true, color: { rgb: "FFFFFF" } },
+  fill: { type: "pattern", pattern: "solid", fgColor: { rgb: "305496" } },
+  border: { bottom: { style: "medium" } },
+  alignment: { horizontal: "center", wrapText: true },
+};
+```
+
+Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme color `{ theme: 4, tint: 0.4 }`. A font you set is filled in from the default (Calibri 11), so reading it back gives the full font. Styles read from a file are frozen and shared between cells that use the same one; to change a cell, assign a new object: `cell.style = { ...cell.style, font: { ...cell.style?.font, bold: true } }`.
+
 ## Supported so far
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
-Planned: styles, merged cells, column widths, frozen panes, hyperlinks, comments, data validation, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
+Styles: fonts, pattern and gradient fills, borders, alignment, cell protection.
+
+Planned: merged cells, column widths, frozen panes, hyperlinks, comments, data validation, keeping charts and images intact when editing an existing file, streaming for large files, and an exceljs-compatible layer.
 
 ## Development
 
