@@ -90,6 +90,7 @@ export interface IconSet {
  * - cellIs: `operator` and one or two `formulas` ("between" takes two): `{ type: "cellIs", operator: "greaterThan", formulas: ["100"], style }`.
  * - expression: `formulas[0]`, relative to the top-left cell of the range: `"$B2>$C2"`.
  * - containsText, notContainsText, beginsWith, endsWith: `text`; the formula Excel needs is filled in when left out.
+ *   With a formula given, `text` may be left out (it is what Excel shows when editing the rule).
  * - containsBlanks, notContainsBlanks, containsErrors, notContainsErrors: nothing more; the formula is filled in.
  * - timePeriod: `timePeriod` and the formula Excel wrote for it (copy it from a file Excel made).
  * - top10: `rank`, and `percent` / `bottom`. aboveAverage: `aboveAverage: false` for below, `equalAverage`, `stdDev`.
@@ -387,11 +388,11 @@ export function conditionalFormatsXml(
       if (r.type === "cellIs") {
         if (!operator || !CELL_OPS.has(operator)) throw new Error(`${where}: cellIs needs an operator such as "greaterThan", not "${operator}"`);
       } else if (TEXT_OPS[r.type]) {
-        if (typeof r.text !== "string") throw new Error(`${where}: ${r.type} needs text`);
+        if (typeof r.text !== "string" && !r.formulas?.length) throw new Error(`${where}: ${r.type} needs text or a formula`);
         operator ??= TEXT_OPS[r.type];
       } else operator = undefined;
       if (operator) a += ` operator="${operator}"`;
-      if (TEXT_OPS[r.type]) a += ` text="${escapeAttr(r.text!)}"`;
+      if (TEXT_OPS[r.type] && typeof r.text === "string") a += ` text="${escapeAttr(r.text)}"`;
       if (r.type === "timePeriod") {
         if (!r.timePeriod || !TIME_PERIODS.has(r.timePeriod)) throw new Error(`${where}: unknown timePeriod "${r.timePeriod}"`);
         a += ` timePeriod="${r.timePeriod}"`;

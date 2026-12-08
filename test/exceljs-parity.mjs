@@ -25,7 +25,7 @@ const GIF = Buffer.from("R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=", "bas
 const stops = [{ position: 0, color: { argb: "FF000000" } }, { position: 1, color: { argb: "FFFFFFFF" } }];
 
 /** The code under test: what a typical exceljs program does. */
-function build(lib) {
+function build(lib, { strict = false } = {}) {
   const wb = new lib.Workbook();
   wb.creator = "me";
   const ws = wb.addWorksheet("Sales", { views: [{ state: "frozen", ySplit: 1 }] });
@@ -134,6 +134,41 @@ function build(lib) {
   plain.commit();
   const all = tb.addTable({ name: "AllButtons", ref: "K2", style: { theme: null }, columns: [{ name: "x", filterButton: true }, { name: "y", filterButton: true }], rows: [[1, 2]] });
   all.showFirstColumn = true;
+  // conditional formatting
+  const fm = wb.addWorksheet("Formats");
+  for (let r = 1; r <= 6; r++) fm.getRow(r).values = [r, r * 2, `t${r}`, r - 3];
+  const red = { type: "pattern", pattern: "solid", bgColor: { argb: "FFFFC7CE" } };
+  fm.addConditionalFormatting({
+    ref: "A1:B6",
+    rules: [
+      { type: "expression", formulae: ["MOD(ROW()+COLUMN(),2)=0"], style: { fill: red, font: { bold: true, color: { argb: "FF9C0006" } } } },
+      { type: "cellIs", operator: "between", formulae: [2, 5], style: { font: { italic: true } } },
+      { type: "top10", rank: 2, percent: true, style: { border: { bottom: { style: "thin", color: { argb: "FF0000FF" } } } } },
+      { type: "aboveAverage", aboveAverage: false, style: { numFmt: "0.0" } },
+    ],
+  });
+  fm.addConditionalFormatting({
+    ref: "C1:C6",
+    rules: [
+      { type: "containsText", operator: "containsText", text: "t3", style: { fill: red } },
+      // exceljs writes these with operator="containsBlanks" and so on, which openpyxl refuses
+      ...(strict ? [] : [
+        { type: "containsText", operator: "containsBlanks", style: { font: { strike: true } } },
+        { type: "containsText", operator: "notContainsErrors", style: { font: { underline: true } } },
+      ]),
+      { type: "timePeriod", timePeriod: "lastWeek", style: { fill: red } },
+    ],
+  });
+  fm.addConditionalFormatting({
+    ref: "D1:D6",
+    rules: [
+      { type: "colorScale", cfvo: [{ type: "min" }, { type: "percentile", value: 50 }, { type: "max" }], color: [{ argb: "FFF8696B" }, { argb: "FFFFEB84" }, { argb: "FF63BE7B" }] },
+      { type: "iconSet", iconSet: "3Arrows", cfvo: [{ type: "percent", value: 0 }, { type: "percent", value: 33 }, { type: "percent", value: 67 }] },
+    ],
+  });
+  fm.addConditionalFormatting({ ref: "E1:E6", rules: [{ type: "dataBar", cfvo: [{ type: "min" }, { type: "max" }], color: { argb: "FF638EC6" } }] });
+  fm.addConditionalFormatting({ ref: "F1:F2", rules: [{ type: "expression", formulae: ["F1>0"], style: {} }] });
+  fm.removeConditionalFormatting((cf) => cf.ref !== "F1:F2");
   return wb;
 }
 
@@ -189,6 +224,25 @@ function readValue(v, cell) {
   return v;
 }
 
+/**
+ * Conditional formats as read. Known differences: exceljs does not read a rule's `text` (sheetcraft
+ * writes and reads it), reads number formats as { id, formatCode } and fills in the defaults of its
+ * Excel 2010 data bar extension (which sheetcraft does not write: its data bars are Excel 2007's).
+ */
+const X14_BAR = ["x14Id", "gradient", "border", "negativeBarColorSameAsPositive", "negativeBarBorderColorSameAsPositive", "axisPosition", "direction", "minLength", "maxLength"];
+const cfFix = (list) =>
+  list.map((f) => ({
+    ...f,
+    rules: f.rules.map((r) => {
+      const o = { ...r };
+      delete o.text;
+      if (o.type === "dataBar") for (const k of X14_BAR) delete o[k];
+      if (o.style?.numFmt?.formatCode) o.style = { ...o.style, numFmt: o.style.numFmt.formatCode };
+      if (o.style?.font) o.style = tidy({ ...o.style, font: fontTidy(o.style.font) }) ?? {};
+      return tidy(o);
+    }),
+  }));
+
 /** Everything the test looks at, as one comparable object. */
 function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
   const out = {};
@@ -222,6 +276,7 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
         style: styleFix({ font: c.font, fill: c.fill, border: c.border, alignment: c.alignment, protection: c.protection }),
       };
     }
+    p.cf = cfFix(tidy(ws.conditionalFormattings) ?? []);
     p.images = ws.getImages().map((i) => [i.imageId, i.range.tl.model, i.range.br?.model, i.range.ext, i.range.editAs, wb.getImage(i.imageId).extension]);
     p.columns = ws.columns.map((c) => [c.number, c.letter, c.width, c.hidden]);
     const eachCell = [];
@@ -316,7 +371,28 @@ if (PY) {
     d.sheets = Object.fromEntries(d.sheets.map((sh) => [sh.name, sh]));
     return d;
   };
-  compare("openpyxl reads both files the same", dump(fileTheirs), dump(fileOurs));
+  // exceljs's file has blank and error rules openpyxl cannot read; sheetcraft's can be read
+  dump(fileOurs);
+  const strictTheirs = join(dir, "exceljs-strict.xlsx");
+  const strictOurs = join(dir, "sheetcraft-strict.xlsx");
+  writeFileSync(strictTheirs, await build(theirs, { strict: true }).xlsx.writeBuffer());
+  writeFileSync(strictOurs, await build(ours, { strict: true }).xlsx.writeBuffer());
+  compare("openpyxl reads both files the same", dump(strictTheirs), dump(strictOurs));
+  const cf = (f) => {
+    const r = spawnSync(PY, ["-I", ORACLE, "cf", f], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return JSON.parse(r.stdout).Formats;
+  };
+  // sheetcraft also writes a text rule's text, and its operator as Excel does
+  const noText = (list) => list.map((f) => ({ ...f, rules: f.rules.map(({ text, ...r }) => (r.type === "containsText" ? { ...r, operator: undefined } : r)) }));
+  const [cfT, cfO] = [cf(strictTheirs), cf(strictOurs)];
+  compare("openpyxl reads the conditional formats of both files the same", noText(cfT), noText(cfO));
+  compare("…and sheetcraft's text rule has its text", cfO[1].rules[0].text, "t3");
+  compare(
+    "openpyxl reads sheetcraft's blank and error rules",
+    cf(fileOurs)[1].rules.slice(1, 3).map((r) => [r.type, r.operator, r.formulas]),
+    [["containsBlanks", undefined, ["LEN(TRIM(C1))=0"]], ["notContainsErrors", undefined, ["NOT(ISERROR(C1))"]]],
+  );
   const tables = (f) => {
     const r = spawnSync(PY, ["-I", ORACLE, "tables", f], { encoding: "utf8" });
     if (r.status !== 0) throw new Error(r.stderr);
@@ -325,7 +401,7 @@ if (PY) {
   };
   // exceljs writes no <totalsRowFormula> for a custom totals function (the cell has the formula)
   const ordersColumns = (d) => d.Tables.Orders.columns.map(({ totalsRowFormula, ...c }) => c);
-  const [tt2, to2] = [tables(fileTheirs), tables(fileOurs)];
+  const [tt2, to2] = [tables(strictTheirs), tables(fileOurs)];
   compare("openpyxl reads the tables of both files the same", tt2, to2, [".Tables.Orders.columns", ".Tables.Plain"]);
   compare("…apart from custom totals formulas, which exceljs does not write", ordersColumns(tt2), ordersColumns(to2));
   compare("sheetcraft writes the custom totals formula", to2.Tables.Orders.columns[3].totalsRowFormula, "COUNTA(Orders[Note])");

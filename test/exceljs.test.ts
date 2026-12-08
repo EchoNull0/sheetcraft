@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import ExcelJS, { ValueType, Workbook } from "../src/exceljs.js";
 import { read } from "../src/index.js";
+import { readZip, writeZip } from "../src/zip.js";
 
 test("default export has the classes exceljs code uses", () => {
   assert.equal(ExcelJS.Workbook, Workbook);
@@ -418,4 +419,104 @@ test("columns added and removed; a table made with the sheetcraft API shows up",
     const st = (await read(b)).sheets[0].tables[1].style;
     assert.deepEqual(st, { name: "TableStyleDark1", showFirstColumn: false, showLastColumn: false, showRowStripes: false, showColumnStripes: false });
   });
+});
+
+test("conditional formatting: exceljs rule shapes become Excel's rules", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  const red = { type: "pattern" as const, pattern: "solid" as const, bgColor: { argb: "FFFFC7CE" } };
+  ws.addConditionalFormatting({
+    ref: "$B$2:$B$9 D2:D9",
+    rules: [
+      { type: "containsText", operator: "containsErrors", style: { fill: red } },
+      { type: "containsText", operator: "notContains", text: 'a"b', style: { fill: red } },
+      { type: "timePeriod", timePeriod: "today", style: { font: { bold: true } } },
+      { type: "iconSet", cfvo: [{ type: "percent", value: 0 }, { type: "percent", value: 50 }, { type: "num", value: "$A$1" }] },
+      { type: "dataBar", cfvo: [{ type: "num", value: 0 }, { type: "max" }], color: { argb: "FF638EC6" }, minLength: 0, maxLength: 100, gradient: false },
+      { type: "aboveAverage", stopIfTrue: true, equalAverage: true, style: { numFmt: "0.0%" } },
+      { type: "iconSet", iconSet: "3TrafficLights", cfvo: [{ type: "min" }, { type: "num", value: 1 }, { type: "num", value: 2 }] },
+    ],
+  });
+  const core = (await read(await wb.xlsx.writeBuffer())).sheets[0].conditionalFormats;
+  assert.equal(core.length, 1);
+  assert.equal(core[0].ref, "B2:B9 D2:D9");
+  const [err, notText, today, icons, bar, avg, lights] = core[0].rules;
+  assert.deepEqual([err.type, err.operator, err.formulas], ["containsErrors", undefined, ["ISERROR(B2)"]]);
+  assert.deepEqual([notText.type, notText.operator, notText.text, notText.formulas], ["notContainsText", "notContains", 'a"b', ['ISERROR(SEARCH("a""b",B2))']]);
+  assert.deepEqual(today.formulas, ["FLOOR(B2,1)=TODAY()"]);
+  // exceljs's default icon set name is not one Excel knows
+  assert.equal(icons.iconSet?.iconSet, "3TrafficLights1");
+  assert.equal(lights.iconSet?.iconSet, "3TrafficLights1");
+  assert.deepEqual(icons.iconSet?.values.map((v) => v.value), ["0", "50", "$A$1"]);
+  assert.deepEqual(bar.dataBar, { values: [{ type: "num", value: "0" }, { type: "max" }], color: { rgb: "FF638EC6" }, minLength: 0, maxLength: 100 });
+  assert.deepEqual([avg.stopIfTrue, avg.equalAverage, avg.style?.numFmt], [true, true, "0.0%"]);
+  assert.deepEqual(core[0].rules.map((r) => r.priority), [1, 2, 3, 4, 5, 6, 7]);
+
+  // and back in exceljs's shape, thresholds as numbers where they are numbers
+  const back = new Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  const rules = back.getWorksheet("S")!.conditionalFormattings[0].rules;
+  assert.deepEqual([rules[0].type, rules[0].operator], ["containsText", "containsErrors"]);
+  assert.deepEqual([rules[1].type, rules[1].operator, rules[1].text], ["notContainsText", "notContains", 'a"b']);
+  assert.deepEqual(rules[3].cfvo, [{ type: "percent", value: 0 }, { type: "percent", value: 50 }, { type: "num", value: "$A$1" }]);
+  assert.deepEqual(rules[4].color, { argb: "FF638EC6" });
+  assert.deepEqual(rules[5].style, { numFmt: "0.0%" });
+});
+
+test("conditional formatting: what cannot be written is refused", async () => {
+  const bad: [object, RegExp][] = [
+    [{ type: "iconSet", iconSet: "3Stars", cfvo: [{ type: "min" }, { type: "num", value: 1 }, { type: "num", value: 2 }] }, /3Stars.*Excel 2010/],
+    [{ type: "iconSet", iconSet: "3Arrows", icons: [{ iconSet: "3Flags", iconId: 0 }], cfvo: [{ type: "min" }, { type: "num", value: 1 }] }, /custom icons/],
+    [{ type: "dataBar", cfvo: [{ type: "min" }, { type: "max" }] }, /2 cfvo and a color/],
+    [{ type: "containsText", operator: "containsText" }, /needs text or a formula/],
+    [{ type: "cellIs", operator: "between", formulae: [1] }, /needs 2 formulas/],
+  ];
+  for (const [rule, msg] of bad) {
+    const wb = new Workbook();
+    wb.addWorksheet("S").addConditionalFormatting({ ref: "A1:A3", rules: [rule as never] });
+    await assert.rejects(wb.xlsx.writeBuffer(), msg, JSON.stringify(rule));
+  }
+});
+
+test("conditional formatting: removing, replacing, and rules left as read keep their extension", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  ws.addConditionalFormatting({ ref: "A1:A3", rules: [{ type: "expression", formulae: ["A1>1"], style: { font: { bold: true } } }] });
+  ws.addConditionalFormatting({ ref: "B1:B3", rules: [{ type: "expression", formulae: ["B1>1"], style: { font: { bold: true } } }] });
+  ws.addConditionalFormatting({ ref: "C1:C3", rules: [{ type: "expression", formulae: ["C1>1"], style: { font: { bold: true } } }] });
+  ws.removeConditionalFormatting(1);
+  assert.deepEqual(ws.conditionalFormattings.map((f) => f.ref), ["A1:A3", "C1:C3"]);
+  ws.removeConditionalFormatting((f) => f.ref === "C1:C3"); // as Array.filter: keeps C
+  assert.deepEqual(ws.conditionalFormattings.map((f) => f.ref), ["C1:C3"]);
+  ws.removeConditionalFormatting();
+  assert.deepEqual(ws.conditionalFormattings, []);
+
+  // a file with an Excel 2010 data bar link and a pivot flag
+  const ext =
+    `<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">` +
+    `<x14:id>{00000000-0000-0000-0000-000000000001}</x14:id></ext></extLst>`;
+  ws.conditionalFormattings = [
+    { ref: "A1:A3", rules: [{ type: "dataBar", cfvo: [{ type: "min" }, { type: "max" }], color: { argb: "FF638EC6" } }] },
+    { ref: "B1:B3", rules: [{ type: "dataBar", cfvo: [{ type: "min" }, { type: "max" }], color: { argb: "FF638EC6" } }] },
+  ];
+  const files = await readZip(await wb.xlsx.writeBuffer());
+  const xml = new TextDecoder().decode(files.get("xl/worksheets/sheet1.xml")!).replaceAll("</dataBar>", `</dataBar>${ext}`).replace(`<conditionalFormatting sqref="B1:B3">`, `<conditionalFormatting pivot="1" sqref="B1:B3">`);
+  files.set("xl/worksheets/sheet1.xml", new TextEncoder().encode(xml));
+  const patched = await writeZip([...files].map(([name, data]) => ({ name, data })));
+
+  const back = new Workbook();
+  await back.xlsx.load(patched);
+  const s = back.getWorksheet("S")!;
+  // the first rule is changed, the second left alone: only it keeps the link
+  (s.conditionalFormattings[0].rules[0].color as { argb: string }).argb = "FFFF0000";
+  const again = new TextDecoder().decode((await readZip(await back.xlsx.writeBuffer())).get("xl/worksheets/sheet1.xml")!);
+  assert.equal(again.split(ext).length, 2, again);
+  assert.match(again, /<conditionalFormatting sqref="A1:A3"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"\/><cfvo type="max"\/><color rgb="FFFF0000"\/><\/dataBar><\/cfRule>/);
+  assert.match(again, /<conditionalFormatting pivot="1" sqref="B1:B3">/);
+
+  // never asked for, the sheetcraft model is written as read
+  const untouched = new Workbook();
+  await untouched.xlsx.load(patched);
+  const plain = new TextDecoder().decode((await readZip(await untouched.xlsx.writeBuffer())).get("xl/worksheets/sheet1.xml")!);
+  assert.equal(plain.split(ext).length, 3);
 });

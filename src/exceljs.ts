@@ -908,6 +908,7 @@ export class Worksheet {
     /** The sheetcraft sheet underneath. */
     readonly sheetcraft: core.Worksheet,
   ) {
+    this.cf = new ConditionalFormattings(sheetcraft);
     // exceljs has a cell for every position of a merge
     for (const m of sheetcraft.merges) {
       const r = decodeRange(m);
@@ -1180,6 +1181,32 @@ export class Worksheet {
     let w = tableWrappers.get(t);
     if (!w) tableWrappers.set(t, (w = Table.fromCore(this, t)));
     return w;
+  }
+
+  // ---- conditional formatting
+
+  /** @internal */
+  readonly cf: ConditionalFormattings;
+
+  /** The sheet's conditional formatting: `{ ref, rules }` entries, a plain array to change as you like. */
+  get conditionalFormattings(): ConditionalFormattingOptions[] {
+    return this.cf.list;
+  }
+  set conditionalFormattings(v: ConditionalFormattingOptions[]) {
+    this.cf.list = v;
+  }
+  /** Add `{ ref: "A1:E7", rules: [{ type: "expression", formulae: ["MOD(ROW()+COLUMN(),2)=0"], style: {…} }] }`. */
+  addConditionalFormatting(cf: ConditionalFormattingOptions): void {
+    this.cf.list.push(cf);
+  }
+  /**
+   * As exceljs: a number removes that entry; a function keeps the entries it returns true for (it is
+   * passed to Array.filter); nothing removes all.
+   */
+  removeConditionalFormatting(filter?: number | ((cf: ConditionalFormattingOptions, i: number) => boolean)): void {
+    if (typeof filter === "number") this.cf.list.splice(filter, 1);
+    else if (typeof filter === "function") this.cf.list = this.cf.list.filter(filter);
+    else this.cf.list = [];
   }
 
   /** Sheet views; the first one's frozen panes are kept (`{ state: "frozen", xSplit, ySplit }`). */
@@ -2066,6 +2093,266 @@ function rangeOf(args: (string | number)[]): string {
   throw new TypeError(`bad range: ${args.join(", ")}`);
 }
 
+// ---------------------------------------------------------------- conditional formatting
+
+export interface ConditionalFormattingValue {
+  type: "min" | "max" | "num" | "percent" | "percentile" | "formula";
+  /** A number, or a formula for type "formula". */
+  value?: number | string;
+}
+
+/**
+ * One rule, as exceljs takes it. Text, blank and error rules are `{ type: "containsText", operator }`
+ * with operator "containsText", "containsBlanks", "notContainsBlanks", "containsErrors" or
+ * "notContainsErrors"; sheetcraft also takes "notContainsText", "beginsWith" and "endsWith".
+ */
+export interface ConditionalFormattingRule {
+  type:
+    | "expression" | "cellIs" | "top10" | "aboveAverage" | "colorScale" | "dataBar" | "iconSet" | "containsText"
+    | "timePeriod" | "duplicateValues" | "uniqueValues" | "beginsWith" | "endsWith" | "notContainsText"
+    | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors";
+  priority?: number;
+  /** For highlighting rules: what a matching cell looks like (font, fill, border, numFmt). */
+  style?: Style;
+  formulae?: (string | number)[];
+  operator?: string;
+  /** Text rules: the text; the formula is made from it when `formulae` is left out. */
+  text?: string;
+  timePeriod?: core.TimePeriod;
+  rank?: number;
+  percent?: boolean;
+  bottom?: boolean;
+  aboveAverage?: boolean;
+  equalAverage?: boolean;
+  stdDev?: number;
+  stopIfTrue?: boolean;
+  /** Color scales, data bars and icon sets: the thresholds. */
+  cfvo?: ConditionalFormattingValue[];
+  /** A color scale's colors (one per threshold), or a data bar's color. */
+  color?: Color | Color[];
+  iconSet?: string;
+  reverse?: boolean;
+  showValue?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  [other: string]: unknown;
+}
+
+export interface ConditionalFormattingOptions {
+  ref: string;
+  rules: ConditionalFormattingRule[];
+}
+
+const TEXT_RULES = new Set(["containsText", "containsBlanks", "notContainsBlanks", "containsErrors", "notContainsErrors", "notContainsText", "beginsWith", "endsWith"]);
+// Icon sets exceljs writes only in Excel 2010's extension, which sheetcraft does not write.
+const EXT_ICONS = new Set(["3Triangles", "3Stars", "5Boxes"]);
+
+function cfvoIn(v: ConditionalFormattingValue): core.CfValue {
+  const out: core.CfValue = { type: v?.type };
+  if (v?.value !== undefined && v.value !== null) out.value = String(v.value);
+  return out;
+}
+function cfvoOut(v: core.CfValue): ConditionalFormattingValue {
+  const out: ConditionalFormattingValue = { type: v.type };
+  if (v.value !== undefined) out.value = /^-?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(v.value) ? Number(v.value) : v.value;
+  return out;
+}
+
+function cfStyleIn(s: Style): core.CfStyle {
+  const out: core.CfStyle = {};
+  if (s.font) out.font = toFont(s.font);
+  if (s.fill) {
+    const f = s.fill;
+    out.fill = f.type === "pattern" ? defined({ type: "pattern" as const, pattern: f.pattern, fgColor: toColor(f.fgColor), bgColor: toColor(f.bgColor) }) : (toFill(f) as core.GradientFill);
+  }
+  if (s.border) out.border = toBorder(s.border);
+  if (s.alignment) out.alignment = toAlignment(s.alignment);
+  if (s.protection) out.protection = defined({ ...s.protection });
+  const nf = s.numFmt as string | { formatCode?: string } | undefined;
+  if (nf !== undefined) out.numFmt = typeof nf === "string" ? nf : nf.formatCode;
+  return defined(out);
+}
+function cfStyleOut(s: core.CfStyle): Style {
+  return defined({
+    font: fromFont(s.font),
+    fill: s.fill && (s.fill.type === "pattern" ? (defined({ type: "pattern", pattern: s.fill.pattern, fgColor: fromColor(s.fill.fgColor), bgColor: fromColor(s.fill.bgColor) }) as FillPattern) : fromFill(s.fill)),
+    border: fromBorder(s.border),
+    alignment: fromAlignment(s.alignment),
+    protection: s.protection && { ...s.protection },
+    numFmt: s.numFmt,
+  });
+}
+
+function periodFormula(p: string, tl: string): string | undefined {
+  switch (p) {
+    case "thisWeek": return `AND(TODAY()-ROUNDDOWN(${tl},0)<=WEEKDAY(TODAY())-1,ROUNDDOWN(${tl},0)-TODAY()<=7-WEEKDAY(TODAY()))`;
+    case "lastWeek": return `AND(TODAY()-ROUNDDOWN(${tl},0)>=(WEEKDAY(TODAY())),TODAY()-ROUNDDOWN(${tl},0)<(WEEKDAY(TODAY())+7))`;
+    case "nextWeek": return `AND(ROUNDDOWN(${tl},0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN(${tl},0)-TODAY()<(15-WEEKDAY(TODAY())))`;
+    case "yesterday": return `FLOOR(${tl},1)=TODAY()-1`;
+    case "today": return `FLOOR(${tl},1)=TODAY()`;
+    case "tomorrow": return `FLOOR(${tl},1)=TODAY()+1`;
+    case "last7Days": return `AND(TODAY()-FLOOR(${tl},1)<=6,FLOOR(${tl},1)<=TODAY())`;
+    case "lastMonth": return `AND(MONTH(${tl})=MONTH(EDATE(TODAY(),0-1)),YEAR(${tl})=YEAR(EDATE(TODAY(),0-1)))`;
+    case "thisMonth": return `AND(MONTH(${tl})=MONTH(TODAY()),YEAR(${tl})=YEAR(TODAY()))`;
+    case "nextMonth": return `AND(MONTH(${tl})=MONTH(EDATE(TODAY(),0+1)),YEAR(${tl})=YEAR(EDATE(TODAY(),0+1)))`;
+  }
+  return undefined;
+}
+
+/** An exceljs rule as a sheetcraft rule; `at` is the first range of the formatting. */
+function cfRuleIn(r: ConditionalFormattingRule, where: string, at: string): core.CfRule {
+  if (!r || typeof r !== "object") throw new TypeError(`${where}: a rule must be an object`);
+  let type = r.type as string;
+  let operator = r.operator;
+  if (type === "containsText") {
+    // exceljs: the operator says which text rule; the file's type is the operator
+    if (operator === "notContains") operator = "notContainsText";
+    if (operator !== undefined && TEXT_RULES.has(operator)) type = operator;
+    operator = undefined;
+  } else if (TEXT_RULES.has(type)) operator = undefined;
+  const out: core.CfRule = { type: type as core.CfRuleType };
+  if (r.priority !== undefined) out.priority = r.priority;
+  if (r.stopIfTrue) out.stopIfTrue = true;
+  if (r.style && !["colorScale", "dataBar", "iconSet"].includes(type)) out.style = cfStyleIn(r.style);
+  if (type === "cellIs" && operator !== undefined) out.operator = operator as core.CfOperator;
+  if (r.formulae?.length) out.formulas = r.formulae.map((f) => String(f));
+  if (r.text !== undefined) out.text = String(r.text);
+  if (r.timePeriod !== undefined) {
+    out.timePeriod = r.timePeriod;
+    if (!out.formulas) {
+      // the formula exceljs (and Excel) writes for the period, from the range's top-left cell
+      const first = decodeRange(at.replace(/\$/g, ""));
+      const f = periodFormula(r.timePeriod, encodeAddress(first.top, first.left));
+      if (f) out.formulas = [f];
+    }
+  }
+  if (type === "top10") {
+    if (r.rank !== undefined) out.rank = r.rank;
+    if (r.percent) out.percent = true;
+    if (r.bottom) out.bottom = true;
+  }
+  if (type === "aboveAverage") {
+    if (r.aboveAverage === false) out.aboveAverage = false;
+    if (r.equalAverage) out.equalAverage = true;
+    if (r.stdDev !== undefined) out.stdDev = r.stdDev;
+  }
+  const cfvo = r.cfvo ?? [];
+  if (type === "colorScale") {
+    const colors = Array.isArray(r.color) ? r.color : [];
+    out.colorScale = { values: cfvo.map(cfvoIn), colors: colors.map((c) => toColor(c) ?? {}) };
+  } else if (type === "dataBar") {
+    const color = Array.isArray(r.color) ? r.color[0] : r.color;
+    if (cfvo.length !== 2 || !color) throw new Error(`${where}: a data bar needs 2 cfvo and a color`);
+    const bar: core.DataBar = { values: [cfvoIn(cfvo[0]), cfvoIn(cfvo[1])], color: toColor(color)! };
+    if (r.minLength !== undefined) bar.minLength = r.minLength;
+    if (r.maxLength !== undefined) bar.maxLength = r.maxLength;
+    if (r.showValue === false) bar.showValue = false;
+    out.dataBar = bar;
+  } else if (type === "iconSet") {
+    if (r.custom || r.icons || (r.iconSet !== undefined && EXT_ICONS.has(r.iconSet)))
+      throw new Error(`${where}: icon set "${r.iconSet}"${r.icons ? " with custom icons" : ""} needs Excel 2010's extension, which sheetcraft does not write`);
+    // exceljs's default name "3TrafficLights" is not one Excel knows; it means "3TrafficLights1"
+    const set: core.IconSet = { iconSet: r.iconSet === undefined || r.iconSet === "3TrafficLights" ? "3TrafficLights1" : r.iconSet, values: cfvo.map(cfvoIn) };
+    if (r.reverse) set.reverse = true;
+    if (r.showValue === false) set.showValue = false;
+    out.iconSet = set;
+  }
+  return out;
+}
+
+/** A sheetcraft rule in exceljs's shape, as exceljs reads it from a file. */
+function cfRuleOut(r: core.CfRule): ConditionalFormattingRule {
+  const t = r.type;
+  const out: ConditionalFormattingRule = t === "containsBlanks" || t === "notContainsBlanks" || t === "containsErrors" || t === "notContainsErrors" || t === "containsText"
+    ? { type: "containsText", operator: t }
+    : { type: t };
+  if (r.operator !== undefined && out.operator === undefined) out.operator = r.operator;
+  if (r.priority !== undefined) out.priority = r.priority;
+  if (r.stopIfTrue) out.stopIfTrue = true;
+  if (r.style) out.style = cfStyleOut(r.style);
+  if (r.formulas?.length) out.formulae = [...r.formulas];
+  if (r.text !== undefined) out.text = r.text;
+  if (r.timePeriod !== undefined) out.timePeriod = r.timePeriod;
+  if (r.rank !== undefined) out.rank = r.rank;
+  if (r.percent) out.percent = true;
+  if (r.bottom) out.bottom = true;
+  if (r.aboveAverage === false) out.aboveAverage = false;
+  if (r.equalAverage) out.equalAverage = true;
+  if (r.stdDev !== undefined) out.stdDev = r.stdDev;
+  if (r.colorScale) {
+    out.cfvo = r.colorScale.values.map(cfvoOut);
+    out.color = r.colorScale.colors.map((c) => fromColor(c) ?? {});
+  } else if (r.dataBar) {
+    const d = r.dataBar;
+    out.cfvo = d.values.map(cfvoOut);
+    out.color = fromColor(d.color) ?? {};
+    if (d.minLength !== undefined) out.minLength = d.minLength;
+    if (d.maxLength !== undefined) out.maxLength = d.maxLength;
+    if (d.showValue === false) out.showValue = false;
+  } else if (r.iconSet) {
+    const s = r.iconSet;
+    out.iconSet = s.iconSet ?? "3TrafficLights1";
+    out.cfvo = s.values.map(cfvoOut);
+    if (s.reverse) out.reverse = true;
+    if (s.showValue === false) out.showValue = false;
+  }
+  return out;
+}
+
+/** Deep copy of plain data, to tell later whether a rule was changed. */
+const snapshot = <T>(v: T): T => structuredClone(v);
+
+/**
+ * A sheet's conditional formatting in exceljs's shape: a plain array, read from the sheetcraft
+ * model when first asked for and written back to it before the file is written. Rules left as read
+ * keep what sheetcraft keeps of them (their Excel 2010 extension link, a pivot flag).
+ */
+export class ConditionalFormattings {
+  #list: ConditionalFormattingOptions[] | undefined;
+  #from = new WeakMap<object, { core: object; snap: unknown }>();
+
+  constructor(private readonly ws: core.Worksheet) {}
+
+  get list(): ConditionalFormattingOptions[] {
+    if (!this.#list) {
+      this.#list = this.ws.conditionalFormats.map((f) => {
+        const o: ConditionalFormattingOptions = { ref: f.ref, rules: f.rules.map((r) => {
+          const e = cfRuleOut(r);
+          this.#from.set(e, { core: r, snap: snapshot(e) });
+          return e;
+        }) };
+        this.#from.set(o, { core: f, snap: f.ref });
+        return o;
+      });
+    }
+    return this.#list;
+  }
+  set list(v: ConditionalFormattingOptions[]) {
+    this.#list = v ?? [];
+  }
+
+  /** Write the exceljs list into the sheetcraft model, if it was used. */
+  sync(): void {
+    if (!this.#list) return;
+    const sheet = this.ws.name;
+    const formats = this.#list.map((f) => {
+      if (!f || typeof f.ref !== "string") throw new TypeError(`${sheet}: a conditional formatting needs a ref`);
+      const where = `${sheet}!${f.ref} conditional formatting`;
+      if (!Array.isArray(f.rules)) throw new TypeError(`${where}: rules must be an array`);
+      const first = f.ref.trim().split(/\s+/)[0];
+      const rules = f.rules.map((r) => {
+        const known = this.#from.get(r);
+        return known && same(r, known.snap) ? (known.core as core.CfRule) : cfRuleIn(r, where, first);
+      });
+      const out: core.ConditionalFormat = { ref: f.ref.trim().split(/\s+/).map((p) => p.replace(/\$/g, "")).join(" "), rules };
+      const known = this.#from.get(f);
+      if (known && known.snap === f.ref && (known.core as core.ConditionalFormat).pivot) out.pivot = true;
+      return out;
+    });
+    this.ws.conditionalFormats.splice(0, this.ws.conditionalFormats.length, ...formats);
+  }
+}
+
 // ---------------------------------------------------------------- workbooks
 
 /** Something to read bytes from: a Node stream or any async iterable of chunks. */
@@ -2197,9 +2484,10 @@ export class Workbook {
     pictureImage.set(p, id);
     return id;
   }
-  /** @internal Bring tables changed through the exceljs model up to date, and read image files. */
+  /** @internal Bring tables and conditional formatting changed through the exceljs model up to date, and read image files. */
   async beforeWrite(): Promise<void> {
     for (const s of this.#core.sheets) for (const t of s.tables) if (tableWrappers.get(t)?.dirty) tableWrappers.get(t)!.sync();
+    for (const s of this.#core.sheets) this.#sheets.get(s)?.cf.sync();
     await this.#loadImageFiles();
   }
   /** Read image files added by filename into the pictures that use them. */
