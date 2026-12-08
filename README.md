@@ -2,7 +2,7 @@
 
 Read and write Excel `.xlsx` files from TypeScript or JavaScript.
 
-- No runtime dependencies. Compression uses the platform's `CompressionStream`, so the same code runs in Node 18+ and modern browsers.
+- No runtime dependencies. Compression uses the platform's `CompressionStream`, so the same code runs in Node 20+ and modern browsers.
 - Dates are written and read as UTC wall-clock time, so results do not depend on the machine's time zone.
 - Identical workbooks produce identical bytes.
 - Tested against [openpyxl](https://openpyxl.readthedocs.io/) in both directions.

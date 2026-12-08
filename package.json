@@ -16,7 +16,7 @@
     "test": "tsc && node --test --test-timeout=120000 dist/test/*.test.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
