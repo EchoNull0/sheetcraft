@@ -14,6 +14,13 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm ci
-      - run: npm test
-      - run: npm publish --provenance --access public
+      - id: already
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if npm view "sheetcraft@$v" version >/dev/null 2>&1; then echo "skip=1" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.already.outputs.skip != '1'
+        run: npm ci
+      - if: steps.already.outputs.skip != '1'
+        run: npm test
+      - if: steps.already.outputs.skip != '1'
+        run: npm publish --provenance --access public

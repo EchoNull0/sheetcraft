@@ -7,7 +7,7 @@ Read and write Excel `.xlsx` files from TypeScript or JavaScript.
 - Identical workbooks produce identical bytes.
 - Tested against [openpyxl](https://openpyxl.readthedocs.io/) in both directions.
 
-Status: early development, not yet published. The API will change.
+Status: 1.0. Install with `npm install sheetcraft`. Semver from here: breaking changes only in major versions, announced first with a deprecation.
 
 ```ts
 import { Workbook, read, write } from "sheetcraft";
