@@ -908,16 +908,61 @@ export class Column {
 
 // ---------------------------------------------------------------- worksheets
 
+/**
+ * Styles of rows or columns, kept on the sheetcraft row or column so they are written to the file
+ * (and read from it), as exceljs does. Reads give exceljs-shaped copies.
+ */
+class LineStyles {
+  constructor(private readonly lines: () => Map<number, core.RowInfo | core.ColumnInfo>, private readonly line: (n: number) => core.RowInfo | core.ColumnInfo) {}
+  get(n: number): Style | undefined {
+    const i = this.lines().get(n);
+    if (!i || (i.numFmt === undefined && i.style === undefined)) return undefined;
+    const st = i.style;
+    const p = st?.protection;
+    return defined({ numFmt: i.numFmt, font: fromFont(st?.font), fill: fromFill(st?.fill), border: fromBorder(st?.border), alignment: fromAlignment(st?.alignment), protection: p ? { ...p } : undefined });
+  }
+  set(n: number, s: Style): this {
+    const st = defined({
+      font: toFont(s.font), fill: toFill(s.fill), border: toBorder(s.border), alignment: toAlignment(s.alignment),
+      protection: s.protection ? defined({ locked: s.protection.locked, hidden: s.protection.hidden }) : undefined,
+    });
+    if (s.numFmt === undefined && !Object.keys(st).length) {
+      this.delete(n);
+      return this;
+    }
+    const i = this.line(n);
+    delete i.styleName;
+    if (s.numFmt !== undefined) i.numFmt = s.numFmt;
+    else delete i.numFmt;
+    if (Object.keys(st).length) i.style = st;
+    else delete i.style;
+    return this;
+  }
+  delete(n: number): boolean {
+    const lines = this.lines(), i = lines.get(n);
+    if (!i) return false;
+    const had = i.numFmt !== undefined || i.style !== undefined || i.styleName !== undefined;
+    delete i.numFmt;
+    delete i.style;
+    delete i.styleName;
+    if (Object.values(i).every((v) => v === undefined)) lines.delete(n);
+    return had;
+  }
+  keys(): number[] {
+    return [...this.lines()].filter(([, i]) => i.numFmt !== undefined || i.style !== undefined).map(([n]) => n);
+  }
+}
+
 export class Worksheet {
   readonly #rows = new Map<number, Row>();
   readonly #columns = new Map<number, Column>();
   readonly #keys = new Map<string, number>();
   /** @internal Header texts given through `columns`. */
   readonly headers = new Map<number, string | string[]>();
-  /** @internal Styles set on rows and columns, given to cells made in them. */
-  readonly rowStyles = new Map<number, Style>();
+  /** @internal Styles set on rows and columns, given to cells made in them; written to the file. */
+  readonly rowStyles = new LineStyles(() => this.sheetcraft.rows, (n) => this.sheetcraft.row(n));
   /** @internal */
-  readonly columnStyles = new Map<number, Style>();
+  readonly columnStyles = new LineStyles(() => this.sheetcraft.columns, (n) => this.sheetcraft.column(n));
 
   /** Validations by address or range (`cell.dataValidation` for one cell). */
   readonly dataValidations = new DataValidations(this);
@@ -931,6 +976,23 @@ export class Worksheet {
   ) {
     this.cf = new ConditionalFormattings(sheetcraft);
     this.#fillMerges();
+    this.#inheritLineStyles();
+  }
+
+  /** As exceljs loads a file: a cell with no format of its own takes its row's and column's, part by part, the row's first. */
+  #inheritLineStyles() {
+    const rows = this.rowStyles.keys(), cols = this.columnStyles.keys();
+    if (!rows.length && !cols.length) return;
+    for (const c of this.sheetcraft.cells()) {
+      if (c.numFmt !== undefined || c.style !== undefined || c.styleName !== undefined) continue;
+      const rs = this.rowStyles.get(c.row), cs = this.columnStyles.get(c.col);
+      if (!rs && !cs) continue;
+      const cell = this.wrap(c);
+      for (const k of ["numFmt", "font", "fill", "border", "alignment", "protection"] as const) {
+        const v = rs?.[k] ?? cs?.[k];
+        if (v !== undefined) (cell as Style)[k] = v as never;
+      }
+    }
   }
 
   /** exceljs has a cell for every position of a merge. */
@@ -1007,7 +1069,6 @@ export class Worksheet {
   /** @internal Drop what is kept for rows up to `upTo`, once a streaming writer has written them. */
   forgetRows(upTo: number) {
     for (const n of this.#rows.keys()) if (n <= upTo) this.#rows.delete(n);
-    for (const n of this.rowStyles.keys()) if (n <= upTo) this.rowStyles.delete(n);
   }
 
   getRow(n: number): Row {
@@ -1085,7 +1146,7 @@ export class Worksheet {
   /** Row `dest` takes row `src`'s style, its cells' styles (with `empty`, those of empty cells too) and its height. */
   #copyStyle(src: number, dest: number, empty: boolean) {
     const s = this.rowStyles.get(src);
-    if (s) this.rowStyles.set(dest, structuredClone(s));
+    if (s) this.rowStyles.set(dest, s);
     else this.rowStyles.delete(dest);
     const to = this.getRow(dest);
     this.getRow(src).eachCell({ includeEmpty: empty }, (c, col) => {
@@ -1102,16 +1163,8 @@ export class Worksheet {
     this.getRow(n).values = values;
   }
 
-  /** @internal After rows moved underneath: move row styles and follow the filter. */
-  rowsShifted(at: number, count: number) {
-    const styles = [...this.rowStyles];
-    this.rowStyles.clear();
-    for (const [r, s] of styles) {
-      if (r < at) this.rowStyles.set(r, s);
-      else if (count > 0) {
-        if (r + count <= MAX_ROWS) this.rowStyles.set(r + count, s);
-      } else if (r >= at - count) this.rowStyles.set(r + count, s);
-    }
+  /** @internal After rows moved underneath (row styles moved with them): follow the filter. */
+  rowsShifted() {
     // a filter set through autoFilter that moved gives its new range; one deleted gives null
     if (this.#autoFilter && autoFilterRef(this.#autoFilter.value) !== this.sheetcraft.autoFilter?.ref) this.#autoFilter = this.sheetcraft.autoFilter ? undefined : { value: null };
   }
@@ -2716,7 +2769,7 @@ export class Workbook {
       if (JSON.stringify(s.conditionalFormats) !== before.get(s)) this.#sheets.get(s)?.cf.reset();
       for (const t of s.tables) tableWrappers.get(t)?.refresh();
     }
-    ws.rowsShifted(at, count);
+    ws.rowsShifted();
   }
   /** Read image files added by filename into the pictures that use them. */
   async #loadImageFiles(): Promise<void> {
@@ -2941,8 +2994,10 @@ export class StreamWorkbookWriter extends Workbook {
     }
   }
 
-  /** As exceljs without useStyles: no cell styles, and dates as mm-dd-yy. */
+  /** As exceljs without useStyles: no cell, row or column styles, and dates as mm-dd-yy. */
   #unstyle(ws: StreamWorksheetWriter, upTo: number) {
+    for (const n of ws.rowStyles.keys()) if (n <= upTo) ws.rowStyles.delete(n);
+    for (const n of ws.columnStyles.keys()) ws.columnStyles.delete(n);
     for (const [n, cells] of cellsByRow(ws.sheetcraft)) {
       if (n > upTo) break;
       for (const c of cells) {
@@ -3358,7 +3413,15 @@ export class StreamWorksheetReader extends Emitter {
         this.#grow(data.number, c.col);
       }
       putCells(sheet, data.cells);
-      if (data.info) sheet.rows.set(data.number, { ...data.info });
+      if (data.info) {
+        const info = { ...data.info };
+        if (!styled) {
+          delete info.numFmt;
+          delete info.style;
+          delete info.styleName;
+        }
+        sheet.rows.set(data.number, info);
+      }
       const ws = new Worksheet(this.workbook.scratch, this.id, sheet);
       yield [{ eventType: "row", value: ws.getRow(data.number) }];
     }

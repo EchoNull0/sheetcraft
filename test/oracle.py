@@ -922,7 +922,68 @@ def make_props(out):
     wb.save(out)
 
 
+def line_style_out(d):
+    """A row's or column dimension's format in sheetcraft's shape (numFmt, style), or None."""
+    if not d.has_style:
+        return None
+    out = {}
+    if d.number_format != "General":
+        out["numFmt"] = d.number_format
+    st = style_out(d)
+    if st:
+        out["style"] = st
+    return out or None
+
+
+def line_styles_out(path):
+    wb = openpyxl.load_workbook(path)
+    out = {}
+    for ws in wb.worksheets:
+        cols = {}
+        for cd in ws.column_dimensions.values():
+            f = line_style_out(cd)
+            if f:
+                for n in range(cd.min or 1, (cd.max or cd.min or 1) + 1):
+                    cols[get_column_letter(n)] = f
+        rows = {}
+        for n, rd in ws.row_dimensions.items():
+            f = line_style_out(rd) if rd.customFormat else None
+            if f:
+                rows[str(n)] = f
+        cells = {c.coordinate: drop_none({"value": enc(c.value), "numFmt": c.number_format if c.number_format != "General" else None,
+                                          "style": style_out(c)}) for c in ws._cells.values()}
+        out[ws.title] = {"columns": cols, "rows": rows, "cells": cells}
+    print(json.dumps(out, sort_keys=True))
+
+
+def make_line_styles(spec_path, out):
+    spec = json.load(open(spec_path))
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, sh in spec.items():
+        ws = wb.create_sheet(name)
+        for letter, f in sh.get("columns", {}).items():
+            cd = ws.column_dimensions[letter]
+            style_in(cd, f.get("style", {}))
+            if "numFmt" in f:
+                cd.number_format = f["numFmt"]
+        for n, f in sh.get("rows", {}).items():
+            rd = ws.row_dimensions[int(n)]
+            style_in(rd, f.get("style", {}))
+            if "numFmt" in f:
+                rd.number_format = f["numFmt"]
+        for ref, v in sh.get("cells", {}).items():
+            ws[ref] = v
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "linestyles":
+        line_styles_out(sys.argv[2])
+        sys.exit(0)
+    if sys.argv[1] == "makelinestyles":
+        make_line_styles(sys.argv[2], sys.argv[3])
+        sys.exit(0)
     if sys.argv[1] == "props":
         props_out(sys.argv[2])
         sys.exit()

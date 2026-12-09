@@ -122,6 +122,16 @@ export interface ColumnInfo {
   outlineLevel?: number;
   /** Set on the column after a collapsed group (its summary column); the grouped columns are also hidden. */
   collapsed?: boolean;
+  /**
+   * Format of the whole column: number format, style and named cell style, as on a cell. Excel uses it
+   * for the column's empty cells and gives it to cells typed in later. Cells that exist keep their own
+   * format (a cell without one shows General, not the column's); setting this does not change them.
+   */
+  numFmt?: string;
+  /** See numFmt. Frozen when read from a file; assign a new object to change it. */
+  style?: Style;
+  /** See numFmt. One of `wb.cellStyles`; undefined means Normal. */
+  styleName?: string;
 }
 
 export interface RowInfo {
@@ -132,6 +142,16 @@ export interface RowInfo {
   outlineLevel?: number;
   /** Set on the row below a collapsed group (its summary row); the grouped rows are also hidden. */
   collapsed?: boolean;
+  /**
+   * Format of the whole row: number format, style and named cell style, as on a cell. Excel uses it
+   * for the row's empty cells and gives it to cells typed in later. Cells that exist keep their own
+   * format (a cell without one shows General, not the row's); setting this does not change them.
+   */
+  numFmt?: string;
+  /** See numFmt. Frozen when read from a file; assign a new object to change it. */
+  style?: Style;
+  /** See numFmt. One of `wb.cellStyles`; undefined means Normal. */
+  styleName?: string;
 }
 
 export type ValidationType = "any" | "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom";

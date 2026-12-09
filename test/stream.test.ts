@@ -33,6 +33,7 @@ function settings(wb: Workbook) {
 function head(ws: Worksheet) {
   ws.column("B").width = 20;
   ws.column(4).hidden = true;
+  Object.assign(ws.column("H"), { numFmt: "0.0%", style: { font: { italic: true } } });
   ws.freeze = { rows: 1, cols: 1 };
 }
 
@@ -53,6 +54,8 @@ function row(wb: Workbook, ws: Worksheet, r: number) {
   if (r === 10) ws.row(10).height = 30;
   if (r === 11 || r === 12) Object.assign(ws.row(r), { outlineLevel: 1, hidden: true });
   if (r === 13) ws.row(13).collapsed = true;
+  if (r === 14) ws.row(14).style = { fill: { type: "pattern", pattern: "solid", fgColor: { rgb: "FFDDEEFF" } } };
+  if (r === 15) ws.row(15).styleName = "Total";
   ws.cell(r, 7).value = "repeated"; // shared strings dedupe this
 }
 

@@ -185,8 +185,11 @@ export function readRow(
   const custom = ht !== undefined && bool(rowEl.attrs.customHeight);
   const level = outlineLevel(rowEl.attrs.outlineLevel);
   const collapsed = bool(rowEl.attrs.collapsed);
-  if (custom || bool(rowEl.attrs.hidden) || level || collapsed) {
+  const rs = bool(rowEl.attrs.customFormat) ? Number(rowEl.attrs.s ?? 0) : 0;
+  const rowFmt = lineFormat(ctx, rs);
+  if (custom || bool(rowEl.attrs.hidden) || level || collapsed || rowFmt) {
     const ri = info(rowNum);
+    if (rowFmt) Object.assign(ri, rowFmt);
     if (custom) ri.height = Number(ht);
     if (bool(rowEl.attrs.hidden)) ri.hidden = true;
     if (level) ri.outlineLevel = level;
@@ -340,6 +343,16 @@ export function readNotes(files: Map<string, Uint8Array>, paths: string[]): { ro
   return out;
 }
 
+/** A row's or column's format from its cellXfs index; undefined when it is the default. */
+function lineFormat(ctx: CellContext, s: number): Pick<RowInfo, "numFmt" | "style" | "styleName"> | undefined {
+  if (!Number.isInteger(s) || s <= 0) return undefined;
+  const out: Pick<RowInfo, "numFmt" | "style" | "styleName"> = {};
+  if (ctx.xfFmt[s] !== undefined) out.numFmt = ctx.xfFmt[s];
+  if (ctx.xfStyle[s] !== undefined) out.style = ctx.xfStyle[s];
+  if (ctx.xfStyleName[s] !== undefined) out.styleName = ctx.xfStyleName[s];
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** An outline level attribute: 1-7, anything else (absent, 0, junk) as undefined. */
 function outlineLevel(v: string | undefined): number | undefined {
   const n = Number(v);
@@ -354,7 +367,8 @@ export function readLayout(doc: XmlElement, ws: Worksheet, ctx: CellContext) {
     const hidden = bool(c.attrs.hidden);
     const level = outlineLevel(c.attrs.outlineLevel);
     const collapsed = bool(c.attrs.collapsed);
-    if (!custom && !hidden && !level && !collapsed) continue;
+    const fmt = lineFormat(ctx, Number(c.attrs.style ?? 0));
+    if (!custom && !hidden && !level && !collapsed && !fmt) continue;
     const min = Number(c.attrs.min), max = Math.min(Number(c.attrs.max), 16384);
     for (let n = min; n <= max; n++) {
       const info = ws.column(n);
@@ -362,6 +376,7 @@ export function readLayout(doc: XmlElement, ws: Worksheet, ctx: CellContext) {
       if (hidden) info.hidden = true;
       if (level) info.outlineLevel = level;
       if (collapsed) info.collapsed = true;
+      if (fmt) Object.assign(info, fmt);
     }
   }
   const view = kid(kid(doc, "sheetViews") ?? doc, "sheetView");

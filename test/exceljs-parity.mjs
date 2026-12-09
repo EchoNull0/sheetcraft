@@ -69,6 +69,13 @@ function build(lib, { strict = false } = {}) {
   ws.getCell("F2").value = 0.125;
   ws.getCell("F2").numFmt = "0.00%";
   ws.getRow(1).font = { bold: true, underline: true };
+  // row and column styles: written as the row's and column's own, and given to cells made later
+  ws.getRow(12).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDDEEFF" } };
+  ws.getRow(12).numFmt = "0.0";
+  ws.getCell("B12").value = 2.5; // takes the row's style (exceljs writes no row without cells)
+  ws.getColumn(8).font = { italic: true };
+  ws.getColumn(8).alignment = { horizontal: "right" };
+  ws.getColumn(8).width = 14; // without a width exceljs writes 9 (see exceljs-stream-parity.mjs)
   ws.getCell("A2").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } };
   ws.getCell("A3").fill = { type: "pattern", pattern: "darkTrellis", fgColor: { argb: "FFFF0000" }, bgColor: { theme: 4, tint: 0.4 } };
   ws.getCell("B2").border = { top: { style: "thin" }, bottom: { style: "double", color: { argb: "FF0000FF" } }, diagonal: { up: true, style: "dashed" } };
@@ -272,6 +279,8 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
     p.cf = cfFix(tidy(ws.conditionalFormattings) ?? []);
     p.images = ws.getImages().map((i) => [i.imageId, i.range.tl.model, i.range.br?.model, i.range.ext, i.range.editAs, wb.getImage(i.imageId).extension]);
     p.columns = ws.columns.map((c) => [c.number, c.letter, c.width, c.hidden]);
+    p.lineStyles = [1, 12].map((n) => styleFix({ numFmt: ws.getRow(n).numFmt, font: ws.getRow(n).font, fill: ws.getRow(n).fill, alignment: ws.getRow(n).alignment }));
+    p.lineStyles.push(...[1, 8].map((n) => styleFix({ numFmt: ws.getColumn(n).numFmt, font: ws.getColumn(n).font, fill: ws.getColumn(n).fill, alignment: ws.getColumn(n).alignment })));
     const eachCell = [];
     ws.getRow(2).eachCell((c, n) => eachCell.push(n));
     ws.getRow(2).eachCell({ includeEmpty: true }, (c, n) => eachCell.push(-n));

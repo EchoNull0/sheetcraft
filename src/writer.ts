@@ -224,9 +224,17 @@ const fmtNum = (n: number, what: string) => {
   return numStr(n);
 };
 
-export function rowAttrs(info: RowInfo | undefined): string {
+/** The cellXfs index of a row's or column's own format; 0 when it has none. */
+function lineXf(info: RowInfo | ColumnInfo, styles: StyleTable): number {
+  if (info.numFmt === undefined && info.style === undefined && info.styleName === undefined) return 0;
+  return styles.xfFor(info.numFmt, info.style, info.styleName);
+}
+
+export function rowAttrs(info: RowInfo | undefined, styles: StyleTable): string {
   if (!info) return "";
   let a = "";
+  const s = lineXf(info, styles);
+  if (s) a += ` s="${s}" customFormat="1"`;
   if (info.height !== undefined) a += ` ht="${fmtNum(info.height, "row height")}" customHeight="1"`;
   if (info.hidden) a += ` hidden="1"`;
   a += outlineAttrs(info, "row");
@@ -266,20 +274,24 @@ function sheetFormatPr(ws: Worksheet, src: XmlElement | undefined, rowDepth?: nu
   return { name: "sheetFormatPr", qname: src?.qname ?? "sheetFormatPr", attrs, children: src?.children ?? [] };
 }
 
-function colsXml(ws: Worksheet): string {
-  const cols = [...ws.columns].filter(([, c]) => c.width !== undefined || c.hidden || outlineAttrs(c, "column")).sort(([a], [b]) => a - b);
+function colsXml(ws: Worksheet, styles: StyleTable): string {
+  const cols = [...ws.columns]
+    .map(([n, c]) => ({ n, c, s: lineXf(c, styles) }))
+    .filter(({ c, s }) => c.width !== undefined || c.hidden || s || outlineAttrs(c, "column"))
+    .sort((a, b) => a.n - b.n);
   if (!cols.length) return "";
   // Neighbouring columns with the same settings share one <col min max>.
-  const groups: { min: number; max: number; c: (typeof cols)[number][1] }[] = [];
-  for (const [n, c] of cols) {
+  const groups: { min: number; max: number; c: ColumnInfo; s: number }[] = [];
+  for (const { n, c, s } of cols) {
     const g = groups[groups.length - 1];
-    if (g && g.max === n - 1 && g.c.width === c.width && !!g.c.hidden === !!c.hidden && outlineAttrs(g.c, "column") === outlineAttrs(c, "column")) g.max = n;
-    else groups.push({ min: n, max: n, c });
+    if (g && g.max === n - 1 && g.c.width === c.width && !!g.c.hidden === !!c.hidden && g.s === s && outlineAttrs(g.c, "column") === outlineAttrs(c, "column")) g.max = n;
+    else groups.push({ min: n, max: n, c, s });
   }
-  const items = groups.map(({ min, max, c }) => {
+  const items = groups.map(({ min, max, c, s }) => {
     let a = ` min="${min}" max="${max}"`;
     // Excel needs a width on every <col>; 8.43 is its default column width.
     a += ` width="${c.width !== undefined ? fmtNum(c.width, "column width") : "8.43"}"`;
+    if (s) a += ` style="${s}"`;
     if (c.width !== undefined) a += ` customWidth="1"`;
     if (c.hidden) a += ` hidden="1"`;
     a += outlineAttrs(c, "column");
@@ -376,10 +388,10 @@ export function rowsXml(ws: Worksheet, cells: Cell[], rows: Iterable<[number, Ro
   const parts: string[] = [];
   cells = cells.filter((c) => !(c.value === null && c.formula === undefined && c.arrayRange === undefined && c.numFmt === undefined && c.style === undefined && c.styleName === undefined));
   const rowInfo = new Map(rows);
-  const rowNums = [...new Set([...cells.map((c) => c.row), ...[...rowInfo].filter(([, r]) => rowAttrs(r)).map(([n]) => n)])].sort((a, b) => a - b);
+  const rowNums = [...new Set([...cells.map((c) => c.row), ...[...rowInfo].filter(([, r]) => rowAttrs(r, styles)).map(([n]) => n)])].sort((a, b) => a - b);
   let ci = 0;
   for (const rn of rowNums) {
-    parts.push(`<row r="${rn}"${rowAttrs(rowInfo.get(rn))}>`);
+    parts.push(`<row r="${rn}"${rowAttrs(rowInfo.get(rn), styles)}>`);
     for (; ci < cells.length && cells[ci].row === rn; ci++) parts.push(cellXml(ws, cells[ci], sst, styles, date1904));
     parts.push("</row>");
   }
@@ -427,7 +439,7 @@ export function sheetFrame(
     sheetFormatPr: ((el) => (el ? serialize(el, src?.ns ?? new Map()) : ""))(
       sheetFormatPr(ws, src?.carried.find((c) => c.el.name === "sheetFormatPr")?.el, o.rowDepth),
     ),
-    cols: colsXml(ws),
+    cols: colsXml(ws, o.styles),
     sheetData: `<sheetData>${SHEET_DATA}</sheetData>`,
     autoFilter: ws.autoFilter ? (checkAutoFilter(ws.name, ws.autoFilter, ws.tables), autoFilterXml(ws.autoFilter, src?.ns ?? new Map())) : "",
     mergeCells: ws.merges.length ? `<mergeCells count="${ws.merges.length}">${ws.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "",

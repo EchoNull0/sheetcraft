@@ -39,6 +39,8 @@ Colors take `"F00"`, `"#FF0000"`, `"FF0000"` or ARGB `"FFFF0000"`, or a theme co
 
 Named cell styles (Excel's Cell Styles gallery: "Good", "Heading 1", your own) are in `wb.cellStyles`, and `cell.styleName` says which one a cell is based on. `wb.applyCellStyle(cell, "Good")` sets the name, the style and the number format together; setting `styleName` alone only records the name, since `style` and `numFmt` are what the cell shows. To add one: `wb.cellStyles.push({ name: "Total", style: { font: { bold: true } }, numFmt: "#,##0" })`.
 
+A whole row or column can have a format too, as when you select a column header in Excel and make it bold: `ws.column("B").style`, `ws.column("B").numFmt`, `ws.row(1).style`, and `styleName`. Excel shows it in the row's or column's empty cells and gives it to cells typed in later. Cells already there keep their own format; a cell you write with no style shows General, not its column's, so give the cell the format as well where it matters.
+
 ### Rich text
 
 Text with formatting inside one cell is a list of runs:
@@ -205,7 +207,7 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - exceljs makes rows for cells you only give a validation, and for image corners, so its `rowCount` can be larger.
 - Inserting and removing rows (`spliceRows`, `insertRow`, `insertRows`, `duplicateRow`) works as Excel's Insert and Delete: formulas on every sheet, merges, validation, conditional formatting, the filter, tables and pictures follow the rows, where exceljs moves only values, styles and defined names. Rows given values are replaced whole, and inserted rows are blank (in exceljs an inserted row keeps the height its place had). Edits Excel refuses (splitting an array formula, deleting a table's header row alone) throw and change nothing. A table change not yet committed must be committed first, and `conditionalFormattings` arrays the edit moved are made again from the sheet, so get them again after.
 - Document properties (`creator`, `title`, `created`, `company`, …) are written as set. exceljs fills an unset `creator` and `lastModifiedBy` with "Unknown" when writing; sheetcraft leaves them out. `revision` is a number, as in exceljs; other properties, such as `identifier` and `version`, are in `workbook.sheetcraft.properties`.
-- A style given in `columns` goes to the column's cells, as in exceljs, but the column itself gets no style or width in the file (exceljs writes both: Excel uses it for cells typed in later).
+- A style set on a row or column is written as the row's or column's own format, as in exceljs, and read back as one; a loaded cell with no format of its own takes its row's and column's, as exceljs does. A column with a style and no width keeps Excel's default width (exceljs writes 9), and a styled row with no cells is written (exceljs leaves it out).
 - Not there yet: page setup, and inserting and removing columns. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
 
 Streaming writes go through `stream.xlsx.WorkbookWriter`, as in exceljs:
@@ -296,7 +298,7 @@ Rows: inserting and deleting rows (`ws.insertRows`, `ws.deleteRows`) as Excel do
 
 Formulas: a shared formula (how Excel stores a formula filled down or across) is read into every cell of its block, with its references moved as Excel moves them, and written back as ordinary formulas. Array formulas (Ctrl+Shift+Enter) keep the range they fill in `cell.arrayRange`.
 
-Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles, rich text in cells.
+Styles: fonts, pattern and gradient fills, borders, alignment, cell protection, named cell styles, rich text in cells, row and column formats.
 
 Layout: merged cells, column widths and hidden columns, row heights and hidden rows, row and column groups (`outlineLevel`, `collapsed`), frozen panes, hyperlinks (web, mail and inside the workbook, on one cell or a range), defined names (workbook and sheet scope).
 

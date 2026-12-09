@@ -147,10 +147,9 @@ function collector() {
   return { stream: s, bytes: () => Buffer.concat(parts) };
 }
 
-// Known difference: exceljs writes a column with a style (as Amount has) with a width of 9 and the
-// style as the column's own; sheetcraft has no column styles yet, so writes neither (its cells, as
-// exceljs's, have the style).
-const COLUMN_STYLE = [".Data.columns[3]", ".sheets.Data.columns.D"];
+// Known difference: exceljs gives a column with a style but no width (as Amount) a width of 9;
+// sheetcraft writes the style and leaves Excel's default width (and without useStyles, no <col> at all).
+const COLUMN_STYLE = [".Data.columns[3][1]", ".sheets.Data.columns.D"];
 
 for (const [label, options] of [
   ["styles", { useStyles: true }],

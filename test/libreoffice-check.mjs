@@ -50,6 +50,9 @@ ws.cell("A5").richText = [{ text: "plain " }, { text: "bold red", font: { bold: 
 ws.set("A6", "merged");
 ws.merge("A6:B6");
 ws.column("D").width = 25;
+// row and column formats, with no cells under them
+ws.column("J").style = { font: { bold: true } };
+ws.row(9).style = { fill: { type: "pattern", pattern: "solid", fgColor: { rgb: "FFDDEEFF" } } };
 ws.row(7).height = 30;
 ws.freeze = { rows: 1, cols: 0 };
 ws.set("E1", "link").hyperlink = "https://example.com/";
@@ -117,6 +120,8 @@ const checks = [
   ["A3 bold italic", st("A3").font?.bold === true && st("A3").font?.italic === true],
   ["B4 percent format kept", back.getCell("B4")?.numFmt === "0.00%"],
   ["A6:B6 merged", back.merges.includes("A6:B6")],
+  ["column J format bold", back.columns.get(10)?.style?.font?.bold === true],
+  ["row 9 format fill", back.rows.get(9)?.style?.fill?.fgColor?.rgb === "FFDDEEFF"],
   ["D width about 25", Math.abs((back.columns.get(4)?.width ?? 0) - 25) < 1],
   ["row 7 height about 30", Math.abs((back.rows.get(7)?.height ?? 0) - 30) < 1],
   ["first row frozen", back.freeze?.rows === 1 && back.freeze?.cols === 0],

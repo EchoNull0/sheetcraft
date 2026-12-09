@@ -1070,3 +1070,41 @@ test("streaming reader: a 1904 workbook's dates, and chartsheets left out", { sk
   for await (const ws of new ExcelJS.stream.xlsx.WorkbookReader(rich)) names.push(ws.name);
   assert.deepEqual(names, ["Data", "Other", "Hidden"]);
 });
+
+test("row and column styles are the file's row and column formats", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  ws.getColumn(2).numFmt = "0.00";
+  ws.getColumn(2).font = { bold: true };
+  ws.getRow(3).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDDEEFF" } };
+  ws.getRow(5).font = { italic: true };
+  ws.getRow(5).font = undefined; // nothing left: no row format
+  ws.getCell("A1").value = 1;
+  const core0 = ws.sheetcraft;
+  assert.deepEqual(core0.column(2), { numFmt: "0.00", style: { font: { bold: true } } });
+  assert.equal(core0.rows.has(5), false);
+
+  // A cell written without a style of its own takes its row's and column's when loaded, as in exceljs.
+  core0.cell("B1").value = 2; // straight on the core sheet: no style
+  core0.cell("B3").value = 3;
+  Object.assign(core0.cell("B4"), { value: 4, numFmt: "0%" }); // has its own: keeps it alone
+  const back = new Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  const s = back.getWorksheet("S")!;
+  assert.equal(s.getColumn(2).font?.bold, true); // filled in from the default font, as cells' are
+  assert.equal(s.getColumn(2).numFmt, "0.00");
+  assert.deepEqual(s.getRow(3).fill, { type: "pattern", pattern: "solid", fgColor: { argb: "FFDDEEFF" } });
+  assert.deepEqual(s.getCell("B1").font, s.getColumn(2).font);
+  assert.equal(s.getCell("B1").numFmt, "0.00");
+  // part by part, the row's first (exceljs's _mergeStyle)
+  assert.deepEqual(s.getCell("B3").fill, s.getRow(3).fill);
+  assert.deepEqual(s.getCell("B3").font, s.getColumn(2).font);
+  assert.equal(s.getCell("A1").font, undefined);
+  assert.equal(s.getCell("B4").numFmt, "0%");
+  assert.equal(s.getCell("B4").font, undefined);
+  // New cells take them too; rows moved by spliceRows keep their styles.
+  assert.deepEqual(s.getCell("B9").font, s.getColumn(2).font);
+  s.spliceRows(2, 0, [], []);
+  assert.deepEqual(s.getRow(5).fill, { type: "pattern", pattern: "solid", fgColor: { argb: "FFDDEEFF" } });
+  assert.equal(s.getRow(3).fill, undefined);
+});
