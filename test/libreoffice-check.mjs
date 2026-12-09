@@ -111,7 +111,7 @@ const checks = [
   ["B1 centered", st("B1").alignment?.horizontal === "center"],
   ["B1 wrapped", st("B1").alignment?.wrapText === true],
   ["C1 italic Arial 16", st("C1").font?.italic === true && st("C1").font?.name === "Arial" && st("C1").font?.size === 16],
-  ["document title, subject, author, keywords, comments", ["title", "subject", "creator", "keywords", "description"].every((k) => wbBack.properties[k] === wb.properties[k])],
+  ...["title", "subject", "creator", "keywords", "description"].map((k) => [`document ${k} ${JSON.stringify(wbBack.properties[k])}`, wbBack.properties[k] === wb.properties[k]]),
   ["document created date", wbBack.properties.created?.getTime() === wb.properties.created.getTime()],
   ["A3 named style Checked", back.getCell("A3")?.styleName === "Checked" && wbBack.cellStyle("Checked")?.style?.font?.bold === true],
   ["A3 bold italic", st("A3").font?.bold === true && st("A3").font?.italic === true],
