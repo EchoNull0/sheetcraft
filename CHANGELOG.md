@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+Documentation only: the README shown on npm now says 1.0 (it still said pre-release).
+
 ## 1.0.0
 
 First release. Read and write .xlsx with no dependencies (Node 20+ and browsers).
