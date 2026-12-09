@@ -70,7 +70,7 @@ export class WorkbookReader {
     const wbPath = workbookPath(files);
     if (wbPath) {
       await load(wbPath);
-      for (const p of bookPartPaths(wbPath, relsFor(files, wbPath))) await load(p);
+      for (const p of bookPartPaths(wbPath, relsFor(files, wbPath), relsFor(files, ""))) await load(p);
     }
     const info = readBookInfo(files);
     return new WorkbookReader(src, entries, files, info.ctx, info.sheets, info.wb);

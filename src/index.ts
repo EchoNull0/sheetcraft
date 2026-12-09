@@ -12,6 +12,7 @@ export { EMU_PER_PIXEL, imageSize, type Picture, type PictureAnchor, type Pictur
 export { WorkbookWriter, SheetWriter, type WorkbookWriterOptions, type SheetWriterOptions } from "./stream.js";
 export { WorkbookReader, type RowData, type ReadSource } from "./readstream.js";
 export type { ByteSource } from "./zip.js";
+export type { DocumentProperties } from "./props.js";
 export { dateToSerial, serialToDate, isDateFormat } from "./numfmt.js";
 
 /** Read an .xlsx file from bytes. */

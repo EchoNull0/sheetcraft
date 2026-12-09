@@ -28,6 +28,22 @@ const stops = [{ position: 0, color: { argb: "FF000000" } }, { position: 1, colo
 function build(lib, { strict = false } = {}) {
   const wb = new lib.Workbook();
   wb.creator = "me";
+  Object.assign(wb, {
+    lastModifiedBy: "you",
+    created: new Date(Date.UTC(2024, 1, 29, 13, 14, 15)),
+    modified: new Date(Date.UTC(2026, 11, 9, 1, 2, 3)),
+    lastPrinted: new Date(Date.UTC(2025, 0, 2, 3, 4, 5)),
+    title: "Report <&>",
+    subject: "Sales",
+    keywords: "q3",
+    category: "Finance",
+    description: "two\nlines",
+    company: "Tiller & Sons",
+    manager: "Chloé",
+    language: "pt-BR",
+    revision: 7,
+    contentStatus: "Draft",
+  });
   const ws = wb.addWorksheet("Sales", { views: [{ state: "frozen", ySplit: 1 }] });
   ws.columns = [
     { header: "Id", key: "id", width: 10 },
@@ -266,12 +282,14 @@ const cfFix = (list) =>
   }));
 
 /** Everything the test looks at, as one comparable object. */
+const PROPS = ["creator", "lastModifiedBy", "created", "modified", "lastPrinted", "title", "subject", "keywords", "category", "description", "company", "manager", "language", "revision", "contentStatus"];
 function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
   const out = {};
   // Built-in names left out: exceljs reads the hidden _xlnm._FilterDatabase that sheetcraft writes
   // for a filtered sheet (as Excel and openpyxl do) as one of its own names; sheetcraft does not.
   out.names = wb.definedNames.model.filter((n) => !n.name.startsWith("_xlnm.")).map((n) => [n.name, [...n.ranges].sort()]).sort();
   out.sheets = wb.worksheets.map((w) => [w.name, w.state, w.id]);
+  out.props = json(Object.fromEntries(PROPS.map((k) => [k, wb[k]])));
   wb.eachSheet((ws, id) => {
     const p = (out[ws.name] = {});
     p.id = id;

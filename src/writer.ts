@@ -1,3 +1,4 @@
+import { appXml, checkProperties, coreXml } from "./props.js";
 import { CellError, type Cell, type CellValue, type TextRun, type ColumnInfo, type DataValidation, type DefinedName, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange, type Range } from "./address.js";
 import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
@@ -743,19 +744,17 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
   const keptBook = book ? carriedXml(book.carried.map((c) => (c.el.name === "bookViews" ? { ...c, el: fixBookViews(c.el, n) } : c)), book.ns, wbKept!.map) : new Map<number, string>();
   if (book) for (const [id, r] of book.wbRels) if (!r.external && KEEP_BOOK_RELS.has(relType(r.type))) wbKept!.keep(id);
   const rootKept = book ? new RelMap(book.pkg, book.rootRels, 3) : undefined;
-  let hasCore = false;
+  // The workbook and both property parts are ours; other package-level parts (custom properties, thumbnails) are copied.
   if (book)
     for (const [id, r] of book.rootRels) {
       const t = relType(r.type);
-      if (t === "officeDocument" || t === "extended-properties") continue;
-      if (t === "core-properties") hasCore = true;
+      if (t === "officeDocument" || t === "extended-properties" || t === "core-properties") continue;
       rootKept!.keep(id);
     }
 
   // Everything we generate; copied parts must not land on these names.
   const reserved = new Set(
-    ["[Content_Types].xml", "_rels/.rels", "docProps/app.xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml", "xl/sharedStrings.xml"]
-      .concat(hasCore ? [] : ["docProps/core.xml"])
+    ["[Content_Types].xml", "_rels/.rels", "docProps/app.xml", "docProps/core.xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml", "xl/sharedStrings.xml"]
       .concat(sheetFiles.map(([p]) => p), sheetKept.map(({ path }) => path.replace("worksheets/", "worksheets/_rels/") + ".rels"))
       .concat(linkedTables.map(({ path }) => relsPath(path)))
       .concat(drawings.flatMap(({ path }) => [path, relsPath(path)]), [...media.parts.keys()])
@@ -797,7 +796,6 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       wbRelsKept,
       rootRelsKept,
       rootKept: rootKept?.used.length ?? 0,
-      hasCore,
     }),
   );
   files.push(...sheetFiles);
@@ -827,7 +825,6 @@ export interface BookParts {
   wbRelsKept?: string[];
   rootRelsKept?: string[];
   rootKept?: number;
-  hasCore?: boolean;
 }
 
 /** The package and workbook parts around the sheets: content types, relationships, workbook.xml, doc properties. */
@@ -837,7 +834,7 @@ export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
   const keptBook = o.keptBook ?? new Map<number, string>();
   const wbRelsKept = o.wbRelsKept ?? [];
   const rootRelsKept = o.rootRelsKept ?? [];
-  const hasCore = o.hasCore ?? false;
+  checkProperties(wb.properties);
   const n = wb.sheets.length;
   const files: [string, string][] = [];
   const defaults = new Map([
@@ -861,7 +858,7 @@ export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
     (o.drawings ?? []).map((p) => `<Override PartName="/${p}" ContentType="${CT}.drawing+xml"/>`).join("") +
     `<Override PartName="/xl/styles.xml" ContentType="${CT}.spreadsheetml.styles+xml"/>` +
     (sst ? `<Override PartName="/xl/sharedStrings.xml" ContentType="${CT}.spreadsheetml.sharedStrings+xml"/>` : "") +
-    (hasCore ? "" : `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>`) +
+    `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>` +
     `<Override PartName="/docProps/app.xml" ContentType="${CT}.extended-properties+xml"/>` +
     copiedTypes.replace(/<Default [^>]*>/g, "") +
     `</Types>`;
@@ -871,21 +868,16 @@ export function bookFiles(wb: Workbook, o: BookParts): [string, string][] {
     relsXml([
       `<Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/>`,
       `<Relationship Id="rId2" Type="${REL}/extended-properties" Target="docProps/app.xml"/>`,
-      ...(hasCore ? [] : [`<Relationship Id="rId${3 + (o.rootKept ?? 0)}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>`]),
+      `<Relationship Id="rId${3 + (o.rootKept ?? 0)}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>`,
       ...rootRelsKept,
     ]),
   ]);
-  if (!hasCore)
-    files.push([
-      "docProps/core.xml",
-      HEAD +
-        `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>`,
-    ]);
+  files.push(["docProps/core.xml", HEAD + coreXml(wb.properties)]);
   // app.xml lists sheet names; a copy from the source could disagree with the sheets we write, so it is always ours.
   files.push([
     "docProps/app.xml",
     HEAD +
-      `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Microsoft Excel</Application></Properties>`,
+      `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">${appXml(wb.properties)}<Application>Microsoft Excel</Application></Properties>`,
   ]);
   const sheetsXml =
     `<sheets>` +

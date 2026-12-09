@@ -57,6 +57,8 @@ const wide = ws.set("A7", "wide link");
 wide.hyperlink = "https://example.com/wide";
 wide.hyperlinkRange = "A7:B7";
 wb.names.push({ name: "Total", ref: "Data!$A$2:$C$2" });
+// document properties
+wb.properties = { title: "Check <&>", subject: "LibreOffice", creator: "sheetcraft test", keywords: "a, b", description: "two\nlines", created: new Date(Date.UTC(2024, 1, 29, 13, 14, 15)) };
 // data validation (no effect on the CSV)
 ws.validations.push(
   { ref: "F2:F5", type: "list", formula1: '"Yes,No"', showErrorMessage: true, error: "Pick one" },
@@ -109,6 +111,8 @@ const checks = [
   ["B1 centered", st("B1").alignment?.horizontal === "center"],
   ["B1 wrapped", st("B1").alignment?.wrapText === true],
   ["C1 italic Arial 16", st("C1").font?.italic === true && st("C1").font?.name === "Arial" && st("C1").font?.size === 16],
+  ["document title, subject, author, keywords, comments", ["title", "subject", "creator", "keywords", "description"].every((k) => wbBack.properties[k] === wb.properties[k])],
+  ["document created date", wbBack.properties.created?.getTime() === wb.properties.created.getTime()],
   ["A3 named style Checked", back.getCell("A3")?.styleName === "Checked" && wbBack.cellStyle("Checked")?.style?.font?.bold === true],
   ["A3 bold italic", st("A3").font?.bold === true && st("A3").font?.italic === true],
   ["B4 percent format kept", back.getCell("B4")?.numFmt === "0.00%"],

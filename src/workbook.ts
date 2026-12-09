@@ -1,3 +1,4 @@
+import type { DocumentProperties } from "./props.js";
 import { decodeAddress, decodeRange, encodeAddress, encodeRange, nameToCol, rangesOverlap, MAX_ROWS } from "./address.js";
 import { deepFreeze, type Color, type Font, type NamedStyle, type Style } from "./styles.js";
 import { palettes, resolveColor } from "./color.js";
@@ -480,6 +481,8 @@ export class Workbook {
    * `styleName` must be one of these when writing. Names are case-insensitive, as in Excel.
    */
   readonly cellStyles: NamedStyle[] = [];
+  /** Title, author, dates and the other document properties. Read from the file; written as they are. */
+  properties: DocumentProperties = {};
 
   /** Find a named cell style, case-insensitive. */
   cellStyle(name: string): NamedStyle | undefined {

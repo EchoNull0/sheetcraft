@@ -2569,19 +2569,53 @@ export class Workbook {
   #sheets = new Map<core.Worksheet, Worksheet>();
   #nextId = 1;
   readonly xlsx = new Xlsx(this);
-  // Document properties: accepted for compatibility, not written yet.
-  creator?: string;
-  lastModifiedBy?: string;
-  created?: Date;
-  modified?: Date;
-  lastPrinted?: Date;
-  title?: string;
-  subject?: string;
-  keywords?: string;
-  category?: string;
-  description?: string;
-  company?: string;
-  manager?: string;
+
+  constructor() {
+    // As exceljs: the text properties start empty and both dates at now.
+    const now = new Date();
+    Object.assign(this.#core.properties, { category: "", company: "", created: now, description: "", keywords: "", manager: "", modified: now, subject: "", title: "" });
+  }
+
+  // Document properties, kept in the sheetcraft workbook's `properties`.
+  get creator() { return this.#core.properties.creator; }
+  set creator(v: string | undefined) { this.#prop("creator", v); }
+  get lastModifiedBy() { return this.#core.properties.lastModifiedBy; }
+  set lastModifiedBy(v: string | undefined) { this.#prop("lastModifiedBy", v); }
+  get created() { return this.#core.properties.created; }
+  set created(v: Date | undefined) { this.#prop("created", v); }
+  get modified() { return this.#core.properties.modified; }
+  set modified(v: Date | undefined) { this.#prop("modified", v); }
+  get lastPrinted() { return this.#core.properties.lastPrinted; }
+  set lastPrinted(v: Date | undefined) { this.#prop("lastPrinted", v); }
+  get title() { return this.#core.properties.title; }
+  set title(v: string | undefined) { this.#prop("title", v); }
+  get subject() { return this.#core.properties.subject; }
+  set subject(v: string | undefined) { this.#prop("subject", v); }
+  get keywords() { return this.#core.properties.keywords; }
+  set keywords(v: string | undefined) { this.#prop("keywords", v); }
+  get category() { return this.#core.properties.category; }
+  set category(v: string | undefined) { this.#prop("category", v); }
+  get description() { return this.#core.properties.description; }
+  set description(v: string | undefined) { this.#prop("description", v); }
+  get company() { return this.#core.properties.company; }
+  set company(v: string | undefined) { this.#prop("company", v); }
+  get manager() { return this.#core.properties.manager; }
+  set manager(v: string | undefined) { this.#prop("manager", v); }
+  get language() { return this.#core.properties.language; }
+  set language(v: string | undefined) { this.#prop("language", v); }
+  get contentStatus() { return this.#core.properties.contentStatus; }
+  set contentStatus(v: string | undefined) { this.#prop("contentStatus", v); }
+  /** A number, as in exceljs; stored as text. */
+  get revision(): number | undefined {
+    const r = this.#core.properties.revision;
+    const n = r === undefined ? NaN : Number.parseInt(r, 10);
+    return Number.isNaN(n) ? undefined : n;
+  }
+  set revision(v: number | undefined) { this.#prop("revision", v === undefined || v === null ? undefined : String(v)); }
+  #prop<K extends keyof core.DocumentProperties>(k: K, v: core.DocumentProperties[K] | null | undefined) {
+    if (v === undefined || v === null) delete this.#core.properties[k];
+    else this.#core.properties[k] = v;
+  }
 
   /** Workbook-wide names of cells and ranges (`cell.name` for one cell). */
   readonly definedNames = new DefinedNames(this);

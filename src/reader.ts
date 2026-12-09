@@ -1,3 +1,4 @@
+import { readApp, readCore } from "./props.js";
 import { CellError, Workbook, type Cell, type CellValue, type RowInfo, type DataValidation, type DefinedName, type Note, type TextRun, type ValidationOperator, type ValidationType, type Worksheet } from "./workbook.js";
 import { XmlParser, attr, kid, kids, parseXml, text, unescapeOoxml, type XmlElement } from "./xml.js";
 import { BUILTIN_NUMFMTS, isDateFormat, serialToDate } from "./numfmt.js";
@@ -78,11 +79,13 @@ export function workbookPath(files: Map<string, Uint8Array>): string | undefined
 }
 
 /** Parts readBookInfo looks at besides .rels files: the workbook and what it links to by type. */
-export function bookPartPaths(wbPath: string, wbRels: Map<string, Rel>): string[] {
+export function bookPartPaths(wbPath: string, wbRels: Map<string, Rel>, rootRels?: Map<string, Rel>): string[] {
   const out = [wbPath];
   for (const r of wbRels.values()) if (!r.external && ["sharedStrings", "styles", "theme"].includes(relType(r.type))) out.push(r.target);
+  for (const r of rootRels?.values() ?? []) if (!r.external && PROPS_RELS.includes(relType(r.type))) out.push(r.target);
   return out;
 }
+const PROPS_RELS = ["core-properties", "extended-properties"];
 
 /**
  * Everything but the cells: workbook settings, shared strings, styles, sheet list and defined names.
@@ -125,6 +128,18 @@ export function readBookInfo(files: Map<string, Uint8Array>): BookInfo {
   const themePath = [...wbRels.values()].find((r) => !r.external && relType(r.type) === "theme")?.target;
   if (themePath && files.has(themePath)) palette.theme = readThemeColors(parseXml(dec.decode(files.get(themePath)!)));
   palettes.set(wb, palette);
+
+  // document properties; a broken properties part is not worth refusing the file over
+  for (const r of rootRels.values()) {
+    if (r.external || !files.has(r.target)) continue;
+    const t = relType(r.type);
+    try {
+      if (t === "core-properties") readCore(dec.decode(files.get(r.target)!), wb.properties);
+      else if (t === "extended-properties") readApp(dec.decode(files.get(r.target)!), wb.properties);
+    } catch {
+      // ignore
+    }
+  }
 
   const sheets: SheetPart[] = [];
   const sheetsEl = kid(wbXml, "sheets");

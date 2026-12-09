@@ -162,6 +162,14 @@ ws.addPicture(readFileSync("chart.png"), "J2", { width: 320, height: 200 });    
 
 At one cell a picture keeps its size and moves with the cell; over a range it is stretched to fill it and moves with its top-left cell, as a picture Excel inserts. PNG, JPEG, GIF and BMP are recognised from their bytes, and their size read from the header; other formats (`emf`, `wmf`, `tiff`, `svg`, `webp`) need `{ type, width, height }`. Pictures read from a file are in `ws.pictures` with their bytes, format, name, alt text and `anchor`, which can be changed or removed: `{ type: "twoCell", from, to, editAs }`, `{ type: "oneCell", from, width, height }` or `{ type: "absolute", x, y, width, height }`. Corners are a cell (1-based) and an offset into it; offsets and sizes are in EMU (`EMU_PER_PIXEL` = 9525). Charts and shapes in the same drawing are kept, in their place among the pictures. A picture as read also keeps its cropping, effects and link while its bytes stay the same. Equal images are stored once.
 
+### Document properties
+
+```ts
+wb.properties = { title: "Q3 sales", creator: "Ana Lima", company: "Tiller & Sons", created: new Date() };
+```
+
+`wb.properties` holds what Excel shows under File ▸ Info: `title`, `subject`, `creator` (author), `keywords`, `description` (comments), `category`, `contentStatus`, `lastModifiedBy`, `revision`, `created`, `modified`, `lastPrinted`, `identifier`, `language`, `version`, `company` and `manager`. They are read from a file and written as they are: nothing is filled in or updated for you, so set `modified` yourself if you want it. Dates are stored to the second. Custom properties (File ▸ Properties ▸ Custom) of a file read are kept, not modelled yet.
+
 ### Moving from exceljs
 
 `sheetcraft/exceljs` has the exceljs API most programs use, so moving over can start with the import:
@@ -196,7 +204,8 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - `worksheet.autoFilter` takes exceljs's forms (`"A1:C1"`, `{ from: "A1", to: { row: 1, column: 3 } }`) and gives back what was set, or the range read. Criteria in a file read are kept while the range stays the same (exceljs drops them); set them with `worksheet.sheetcraft.autoFilter`. The hidden `_xlnm._FilterDatabase` name Excel keeps is written too, so exceljs reading the file finds it among its defined names.
 - exceljs makes rows for cells you only give a validation, and for image corners, so its `rowCount` can be larger.
 - Inserting and removing rows (`spliceRows`, `insertRow`, `insertRows`, `duplicateRow`) works as Excel's Insert and Delete: formulas on every sheet, merges, validation, conditional formatting, the filter, tables and pictures follow the rows, where exceljs moves only values, styles and defined names. Rows given values are replaced whole, and inserted rows are blank (in exceljs an inserted row keeps the height its place had). Edits Excel refuses (splitting an array formula, deleting a table's header row alone) throw and change nothing. A table change not yet committed must be committed first, and `conditionalFormattings` arrays the edit moved are made again from the sheet, so get them again after.
-- Not there yet: page setup, inserting and removing columns, and the streaming `stream.xlsx` classes. Document properties (`creator`, `created`, …) are accepted but not written. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+- Document properties (`creator`, `title`, `created`, `company`, …) are written as set. exceljs fills an unset `creator` and `lastModifiedBy` with "Unknown" when writing; sheetcraft leaves them out. `revision` is a number, as in exceljs; other properties, such as `identifier` and `version`, are in `workbook.sheetcraft.properties`.
+- Not there yet: page setup, inserting and removing columns, and the streaming `stream.xlsx` classes. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
 
 ### Large files
 
@@ -266,9 +275,11 @@ Filters: `ws.autoFilter` with value, custom, top 10 and dynamic criteria, date g
 
 Tables: name, range, header and totals rows, column names, totals functions and labels, calculated columns, style and banding, filter buttons (each column's can be hidden: `hiddenButton`). Filter and sort settings, area styles and Excel extensions of a read table are kept while its range stays the same; a query table keeps its connection part.
 
-Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), colour and icon filters, the sort state, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, also after rows are inserted or deleted (it moves with its rows, but its data range does not). Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
+Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), colour and icon filters, the sort state, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and custom document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, also after rows are inserted or deleted (it moves with its rows, but its data range does not). Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
+
+Document properties: title, author, dates, company and the rest of File ▸ Info (`wb.properties`).
 
 Large files: streaming writer (`WorkbookWriter`) and reader (`WorkbookReader`), ZIP64 reading and writing.
 

@@ -886,7 +886,49 @@ def make_filters(out):
     wb.save(out)
 
 
+PROP_KEYS = ["title", "subject", "creator", "keywords", "description", "lastModifiedBy", "revision", "created",
+             "modified", "lastPrinted", "category", "contentStatus", "identifier", "language", "version"]
+
+
+def props_out(path):
+    p = openpyxl.load_workbook(path).properties
+    out = {}
+    for k in PROP_KEYS:
+        v = getattr(p, k)
+        if v is None:
+            continue
+        out[k] = v.strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(v, "strftime") else v
+    print(json.dumps(out, sort_keys=True))
+
+
+def make_props(out):
+    import datetime
+    wb = openpyxl.Workbook()
+    p = wb.properties
+    p.title = "Quarterly <report> & notes"
+    p.subject = "Sales"
+    p.creator = "Ana Lima"
+    p.keywords = "sales; q3"
+    p.description = "Line one\nline two"
+    p.lastModifiedBy = "Bo"
+    p.revision = "7"
+    p.category = "Finance"
+    p.contentStatus = "Draft"
+    p.identifier = "doc-42"
+    p.language = "pt-BR"
+    p.version = "1.2"
+    p.created = datetime.datetime(2024, 2, 29, 13, 14, 15)
+    p.lastPrinted = datetime.datetime(2025, 1, 2, 3, 4, 5)
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "props":
+        props_out(sys.argv[2])
+        sys.exit()
+    if sys.argv[1] == "makeprops":
+        make_props(sys.argv[2])
+        sys.exit()
     if sys.argv[1] == "translate":
         translate(sys.argv[2])
         sys.exit()

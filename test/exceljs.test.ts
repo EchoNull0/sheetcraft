@@ -732,3 +732,35 @@ test("insertRows and insertRow: style sources and empty cells", () => {
   assert.equal(ws.getCell("A4").font?.bold, true);
   assert.equal(ws.getCell("A5").value, "two");
 });
+
+test("document properties: exceljs defaults, kept in the sheetcraft workbook, written and read", async () => {
+  const wb = new Workbook();
+  assert.equal(wb.title, "");
+  assert.equal(wb.company, "");
+  assert.ok(wb.created instanceof Date);
+  assert.equal(wb.modified, wb.created);
+  assert.equal(wb.creator, undefined);
+  wb.creator = "me";
+  wb.revision = 12;
+  wb.lastPrinted = new Date(Date.UTC(2025, 0, 2));
+  assert.equal(wb.sheetcraft.properties.creator, "me");
+  assert.equal(wb.sheetcraft.properties.revision, "12");
+  wb.title = undefined;
+  assert.ok(!("title" in wb.sheetcraft.properties));
+  (wb as { company?: string | null }).company = null;
+  assert.ok(!("company" in wb.sheetcraft.properties));
+  wb.addWorksheet("A");
+  const core = await read(await wb.xlsx.writeBuffer());
+  assert.equal(core.properties.creator, "me");
+  assert.equal(core.properties.revision, "12");
+  assert.equal(core.properties.lastPrinted?.toISOString(), "2025-01-02T00:00:00.000Z");
+  assert.equal(core.properties.subject, "");
+  // loading replaces them with the file's
+  core.properties = { title: "only", revision: "draft" };
+  const back = new Workbook();
+  await back.xlsx.load(await (await import("../src/index.js")).write(core));
+  assert.equal(back.title, "only");
+  assert.equal(back.revision, undefined);
+  assert.equal(back.created, undefined);
+  assert.equal(back.company, undefined);
+});
