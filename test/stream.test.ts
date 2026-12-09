@@ -316,3 +316,20 @@ with z.open("zeros.bin") as f:
 print(json.dumps([info, z.read("after.txt").decode()]))`, p);
   assert.deepEqual(JSON.parse(out), [{ "zeros.bin": n * (1 << 24), "after.txt": 5 }, "after"]);
 });
+
+test("openSheet leaves earlier sheets open; a later sheet writes nothing until they are committed", async () => {
+  const w = new WorkbookWriter();
+  const bytes = new Response(w.readable).arrayBuffer();
+  const a = w.openSheet("A");
+  const b = w.openSheet("B");
+  await b.addRow(["b1"]);
+  await assert.rejects(b.flush(), /commit sheet "A" before writing "B"/);
+  await assert.rejects(b.commit(), /commit sheet "A"/);
+  await a.addRow(["a1"]);
+  await a.flush();
+  await a.commit();
+  await b.addRow(["b2"]);
+  await w.close();
+  const back = await read(await bytes);
+  assert.deepEqual([back.sheet("A")!.get("A1"), back.sheet("B")!.get("A1"), back.sheet("B")!.get("A2")], ["a1", "b1", "b2"]);
+});

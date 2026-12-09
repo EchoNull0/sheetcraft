@@ -51,6 +51,8 @@ interface Shared {
   drawingCount: { n: number };
   drawingPaths: string[];
   definedNames(): Set<string>;
+  /** Throws if a sheet added before this one is still open: sheets are written in order. */
+  checkTurn(index: number): void;
   committed(index: number, notes: boolean): void;
   fail(e: unknown): unknown;
 }
@@ -87,7 +89,8 @@ export class WorkbookWriter {
   #settings = "";
   readonly #written: Worksheet[] = [];
   readonly #noteSheets: number[] = [];
-  #current?: SheetWriter;
+  /** Sheets added and not yet committed, in order. */
+  readonly #open: SheetWriter[] = [];
   #done = false;
   #error?: unknown;
 
@@ -118,10 +121,20 @@ export class WorkbookWriter {
     return JSON.stringify([wb.date1904, wb.defaultFont ?? null, wb.cellStyles]);
   }
 
-  /** Start the next sheet. The sheet before it is committed first. */
+  /** Start the next sheet. The sheets before it are committed first. */
   async addSheet(name?: string, options: SheetWriterOptions = {}): Promise<SheetWriter> {
     this.#check();
-    if (this.#current) await this.#current.commit();
+    for (const s of [...this.#open]) await s.commit();
+    return this.openSheet(name, options);
+  }
+
+  /**
+   * Start the next sheet, leaving the sheets before it open. Its rows are held until they are
+   * all committed: a sheet writes nothing (flush, commit, or addRow once it holds many rows)
+   * while one added before it is open.
+   */
+  openSheet(name?: string, options: SheetWriterOptions = {}): SheetWriter {
+    this.#check();
     const wb = this.workbook;
     if (!this.#shared) {
       try {
@@ -139,9 +152,13 @@ export class WorkbookWriter {
           drawingCount: { n: 0 },
           drawingPaths: [],
           definedNames: () => new Set(wb.names.map((n) => n.name.toLowerCase())),
+          checkTurn: (i) => {
+            const first = this.#open[0];
+            if (first && this.#written.indexOf(first.sheet) < i) throw new Error(`commit sheet "${first.name}" before writing "${this.#written[i].name}": sheets are written in order`);
+          },
           committed: (i, notes) => {
             if (notes) this.#noteSheets.push(i + 1);
-            this.#current = undefined;
+            this.#open.splice(this.#open.findIndex((s) => s.sheet === this.#written[i]), 1);
           },
           fail: (e) => this.#fail(e),
         };
@@ -154,14 +171,15 @@ export class WorkbookWriter {
     if (d !== undefined && (!Number.isInteger(d) || d < 0 || d > 7)) throw new Error(`bad rowOutlineDepth: ${d} (0-7)`);
     const ws = wb.addSheet(name);
     this.#written.push(ws);
-    this.#current = new SheetWriter(ws, this.#written.length - 1, this.#shared, d ?? 0);
-    return this.#current;
+    const sw = new SheetWriter(ws, this.#written.length - 1, this.#shared, d ?? 0);
+    this.#open.push(sw);
+    return sw;
   }
 
   /** Commit the open sheet and finish the file. `readable` ends after this. */
   async close(): Promise<void> {
     this.#check();
-    if (this.#current) await this.#current.commit();
+    for (const s of [...this.#open]) await s.commit();
     this.#done = true;
     try {
       const wb = this.workbook;
@@ -201,6 +219,11 @@ export class SheetWriter {
   readonly #index: number;
   #entry?: { write(chunk: Uint8Array): Promise<void>; close(): Promise<void> };
   #head = "";
+  /** Whether the part before the rows has been made. */
+  #started = false;
+  /** XML made and not yet sent. */
+  readonly #queue: Uint8Array[] = [];
+  #sending: Promise<void> = Promise.resolve();
   #rowDepth: number;
   /** Last row written. */
   #written = 0;
@@ -251,10 +274,10 @@ export class SheetWriter {
     return row;
   }
 
-  /** Write out every row the sheet holds now. */
-  flush(): Promise<void> {
+  /** Write out the rows the sheet holds now, up to row `upTo` (all of them by default). */
+  flush(upTo = Infinity): Promise<void> {
     this.#check();
-    return this.#flush(Infinity);
+    return this.#flush(upTo);
   }
 
   /** Write the rest of the sheet. Nothing can be added to it after this. */
@@ -317,16 +340,26 @@ export class SheetWriter {
   }
 
   async #flush(upTo: number): Promise<void> {
+    this.render(upTo);
+    await this.#send();
+  }
+
+  /**
+   * @internal Turn the rows held up to `upTo` into XML now, to be sent with the next flush or
+   * commit. Text is much smaller than the cells it comes from.
+   */
+  render(upTo: number): void {
     const ws = this.sheet;
     const ctx = this.#ctx;
+    if (!this.#started) ctx.checkTurn(this.#index);
     try {
-      if (!this.#entry) {
+      if (!this.#started) {
         // The part before the rows is written now, so what it holds is fixed from here on.
         for (const r of ws.rows.values()) this.#rowDepth = Math.max(this.#rowDepth, r.outlineLevel ?? 0);
         const { xml } = sheetFrame(ws, { styles: ctx.styles, hyperlinks: "", links: 0, notes: false, rowDepth: this.#rowDepth });
         this.#head = xml.slice(0, xml.indexOf(SHEET_DATA));
-        this.#entry = await ctx.zip.entry(`xl/worksheets/sheet${this.#index + 1}.xml`);
-        await this.#entry.write(enc.encode(this.#head));
+        this.#queue.push(enc.encode(this.#head));
+        this.#started = true;
       }
       const cells = takeCells(ws, upTo);
       const rows = [...ws.rows].filter(([n]) => n <= upTo);
@@ -350,10 +383,25 @@ export class SheetWriter {
       }
       const xml = rowsXml(ws, cells, rows, ctx.sst, ctx.styles, ctx.date1904);
       this.#written = last;
-      await this.#entry.write(enc.encode(xml));
+      this.#queue.push(enc.encode(xml));
     } catch (e) {
       this.#committed = true;
       throw ctx.fail(e);
     }
+  }
+
+  /** Send the XML made so far, one send at a time. */
+  #send(): Promise<void> {
+    const ctx = this.#ctx;
+    this.#sending = this.#sending.then(async () => {
+      try {
+        this.#entry ??= await ctx.zip.entry(`xl/worksheets/sheet${this.#index + 1}.xml`);
+        while (this.#queue.length) await this.#entry.write(this.#queue.shift()!);
+      } catch (e) {
+        this.#committed = true;
+        throw ctx.fail(e);
+      }
+    });
+    return this.#sending;
   }
 }

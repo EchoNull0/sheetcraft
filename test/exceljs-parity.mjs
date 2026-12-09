@@ -10,6 +10,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import * as ours from "../dist/src/exceljs.js";
+import { json, tidy, fontTidy, readTidy, readValue } from "./parity-tools.mjs";
 
 const require = createRequire(process.env.EXCELJS_DIR ? join(process.env.EXCELJS_DIR, "x.js") : import.meta.url);
 const theirs = require("exceljs");
@@ -211,57 +212,6 @@ function build(lib, { strict = false } = {}) {
 }
 
 const CELLS = ["B2", "C3", "E5", "B6", "C6", "D6", "E6", "H2", "I2", "H3", "I4", "H5", "K2", "A11", "A12", "A13", "A14", "B12", "B13", "B14", "C12", "D12", "E13", "C6", "A1", "B1", "C1", "A2", "B2", "C2", "D2", "D3", "D4", "E2", "E3", "E4", "E5", "E6", "E7", "F2", "A3", "B3", "B4", "B5", "C5", "C6", "C7", "G1", "H2", "G4", "H5", "A5", "B6", "A8", "A9", "A10", "Z99"];
-/** JSON with sorted keys and dates as ISO text, so values compare whatever their key order. */
-const json = (v) =>
-  JSON.stringify(v, function (k, x) {
-    const raw = this[k];
-    if (raw instanceof Date) return `date:${raw.toISOString()}`;
-    if (x && typeof x === "object" && !Array.isArray(x)) return Object.fromEntries(Object.keys(x).sort().map((key) => [key, x[key]]));
-    return x;
-  });
-/** Style objects without empty parts, keys sorted, so the two libraries' shapes compare. */
-function tidy(o) {
-  if (o === undefined || o === null) return undefined;
-  if (Array.isArray(o)) return o.map(tidy);
-  if (typeof o !== "object" || o instanceof Date) return o;
-  const out = {};
-  for (const k of Object.keys(o).sort()) {
-    const v = tidy(o[k]);
-    if (v === undefined || v === false) continue;
-    if (typeof v === "object" && !Array.isArray(v) && !(v instanceof Date) && Object.keys(v).length === 0) continue;
-    out[k] = v;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-/** A font without the default font's properties, which files spell out and readers fill in. */
-function fontTidy(font) {
-  if (!font) return undefined;
-  const f = { ...font };
-  if (f.name === "Calibri") delete f.name;
-  if (f.size === 11) delete f.size;
-  if (f.family === 2) delete f.family;
-  if (f.scheme === "minor") delete f.scheme;
-  if (f.color?.theme === 1 && Object.keys(f.color).length === 1) delete f.color;
-  return Object.keys(f).length ? f : undefined;
-}
-/** What exceljs fills in when reading a file: the default font and empty fills/borders. */
-function readTidy(style) {
-  const s = tidy(style) ?? {};
-  if (s.font) s.font = fontTidy(s.font);
-  if (s.fill?.pattern === "none") delete s.fill;
-  return tidy(s);
-}
-/**
- * A read value in one form. Known difference: exceljs reads a shared formula as { formula, ref,
- * shareType } and { sharedFormula } in the other cells; sheetcraft reads plain formulas (the same
- * cell.formula text). Rich-text fonts: as readTidy.
- */
-function readValue(v, cell) {
-  if (v && typeof v === "object" && ("sharedFormula" in v || v.shareType === "shared")) return { formula: cell.formula, result: v.result };
-  if (v && typeof v === "object" && "richText" in v) return { richText: v.richText.map((r) => (fontTidy(r.font) ? { text: r.text, font: fontTidy(r.font) } : { text: r.text })) };
-  return v;
-}
-
 /**
  * Conditional formats as read. Known differences: exceljs does not read a rule's `text` (sheetcraft
  * writes and reads it), reads number formats as { id, formatCode } and fills in the defaults of its

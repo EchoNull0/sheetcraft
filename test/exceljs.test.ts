@@ -778,3 +778,182 @@ test("adding rows one by one takes time in proportion to the rows", () => {
   const small = time(5000), big = time(40000);
   assert.ok(big < small * 25 + 200, `5000 rows ${small.toFixed(0)} ms, 40000 rows ${big.toFixed(0)} ms`);
 });
+
+// ---------------------------------------------------------------- stream.xlsx.WorkbookWriter
+
+function sink() {
+  const s = new PassThrough();
+  const parts: Buffer[] = [];
+  s.on("data", (c: Buffer) => parts.push(c));
+  return { stream: s, bytes: () => new Uint8Array(Buffer.concat(parts)) };
+}
+
+test("streaming writer: committed rows are written out and leave memory", async () => {
+  const out = sink();
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: out.stream, useStyles: true });
+  const ws = wb.addWorksheet("Data");
+  ws.columns = [{ header: "N", key: "n", width: 6 }, { header: "Text", key: "t" }];
+  for (let i = 1; i <= 5000; i++) {
+    const row = ws.addRow({ n: i, t: `row ${i}` });
+    if (i === 10) row.getCell(2).font = { bold: true };
+    row.commit();
+    // the sheet holds only rows not yet turned into XML
+    assert.ok(ws.sheetcraft.cells().length <= 2 * 100, `${ws.sheetcraft.cells().length} cells held at row ${i}`);
+  }
+  assert.throws(() => ws.getRow(20), /committed/);
+  assert.throws(() => ws.getCell("A20"), /committed/);
+  assert.equal(ws.findRow(20), undefined);
+  assert.equal(ws.lastRow, undefined);
+  assert.equal(ws.rowCount, 5001);
+  ws.addRow([1, "after"]);
+  assert.equal(ws.lastRow!.number, 5002);
+  await wb.commit();
+  const back = await read(out.bytes());
+  const s = back.sheet("Data")!;
+  assert.equal(s.lastRow, 5002);
+  assert.equal(s.get("B11"), "row 10");
+  assert.equal(s.cell("B11").style?.font?.bold, true);
+  assert.equal(s.columns.get(1)?.width, 6);
+  assert.equal(back.properties.creator, "ExcelJS");
+});
+
+test("streaming writer: sheets can be filled in any order and come out in the order added", async () => {
+  const out = sink();
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: out.stream });
+  const a = wb.addWorksheet("A");
+  const b = wb.addWorksheet("B");
+  for (let i = 1; i <= 300; i++) {
+    a.addRow([`a${i}`]).commit();
+    b.addRow([`b${i}`]).commit();
+    if (i % 100 === 0) await new Promise((r) => setImmediate(r));
+  }
+  // B's rows wait for A; B can still change its columns until its rows are written
+  b.getColumn(1).width = 30;
+  a.commit();
+  b.addRow(["last"]);
+  await wb.commit();
+  assert.equal(b.committed, true);
+  const back = await read(out.bytes());
+  assert.deepEqual(back.sheets.map((s) => s.name), ["A", "B"]);
+  assert.equal(back.sheet("A")!.get("A300"), "a300");
+  assert.equal(back.sheet("B")!.get("A300"), "b300");
+  assert.equal(back.sheet("B")!.get("A301"), "last");
+  assert.equal(back.sheet("B")!.columns.get(1)?.width, 30);
+});
+
+test("streaming writer: without useStyles, cells are unstyled and dates mm-dd-yy, as exceljs", async () => {
+  const out = sink();
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: out.stream, creator: "me", useSharedStrings: true });
+  const ws = wb.addWorksheet();
+  const row = ws.addRow([new Date(Date.UTC(2024, 1, 3)), 1.5, "x", "x"]);
+  row.getCell(2).numFmt = "0.00";
+  row.getCell(3).font = { bold: true };
+  assert.equal(ws.getCell("C1").font?.bold, true);
+  await wb.commit();
+  const back = await read(out.bytes());
+  const s = back.sheet("sheet1")!;
+  assert.equal(s.cell("A1").numFmt, "mm-dd-yy");
+  assert.deepEqual(s.get("A1"), new Date(Date.UTC(2024, 1, 3)));
+  assert.equal(s.cell("B1").numFmt, undefined);
+  assert.equal(s.cell("C1").style, undefined);
+  assert.equal(back.properties.creator, "me");
+  const files = await readZip(out.bytes());
+  assert.ok(files.has("xl/sharedStrings.xml"));
+});
+
+test("streaming writer: what it cannot do is refused", () => {
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: sink().stream });
+  const ws = wb.addWorksheet("S");
+  ws.addRow([1]);
+  assert.throws(() => ws.spliceRows(1, 1), /streaming/);
+  assert.throws(() => ws.insertRow(1, [2]), /streaming/);
+  assert.throws(() => ws.insertRows(1, [[2]]), /streaming/);
+  assert.throws(() => ws.duplicateRow(1, 1), /streaming/);
+  assert.throws(() => ws.addTable({ name: "T", ref: "A1", columns: [{ name: "x" }], rows: [] }), /streaming/);
+  assert.throws(() => wb.removeWorksheet("S"), /cannot remove/);
+  // committing an earlier row after a later one changes nothing
+  const early = ws.getRow(5);
+  ws.getRow(10).commit();
+  early.commit();
+  assert.throws(() => ws.getRow(7), /committed/);
+  assert.equal(ws.addRow([1]).number, 11);
+  ws.commit();
+  assert.throws(() => ws.getCell("A5"), /committed/);
+});
+
+test("streaming writer: a failing stream fails commit()", async () => {
+  const { Writable } = await import("node:stream");
+  const bad = new Writable({ write: (_c, _e, cb) => cb(new Error("disk full")) });
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: bad });
+  const ws = wb.addWorksheet("S");
+  // more than the stream buffers hold, so the writer waits on a stream that has failed
+  const { randomBytes } = await import("node:crypto");
+  for (let i = 0; i < 20000; i++) {
+    ws.addRow([i, randomBytes(32).toString("hex")]).commit();
+    if (i % 1000 === 0) await new Promise((r) => setImmediate(r));
+  }
+  await assert.rejects(wb.commit(), /disk full/);
+});
+
+test("streaming writer: to a file, or to `readable` when given neither", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheetcraft-stream-"));
+  const file = join(dir, "s.xlsx");
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: file });
+  wb.addWorksheet("F").addRow(["file"]).commit();
+  await wb.commit();
+  const { readFileSync } = await import("node:fs");
+  assert.equal((await read(readFileSync(file))).sheet("F")!.get("A1"), "file");
+
+  const wb2 = new ExcelJS.stream.xlsx.WorkbookWriter();
+  const bytes = new Response(wb2.readable).arrayBuffer();
+  const ws = wb2.addWorksheet("R");
+  ws.addRow(["readable"]);
+  ws.getCell("B1").value = { text: "link", hyperlink: "https://example.com/" };
+  ws.getCell("A1").note = "hi";
+  ws.mergeCells("C1:D2");
+  await wb2.commit();
+  const s = (await read(await bytes)).sheet("R")!;
+  assert.equal(s.get("A1"), "readable");
+  assert.equal(s.cell("B1").hyperlink, "https://example.com/");
+  assert.equal(s.cell("A1").note?.text, "hi");
+  assert.deepEqual(s.merges, ["C1:D2"]);
+});
+
+test("streaming writer: pictures, as with a workbook in memory", async () => {
+  const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR42mP8z8DwnwEIGAEOBQIA/5bX4QAAAABJRU5ErkJggg==", "base64");
+  const out = sink();
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: out.stream });
+  const id = wb.addImage({ buffer: PNG, extension: "png" });
+  const ws = wb.addWorksheet("P");
+  ws.addRow(["x"]).commit();
+  ws.addImage(id, "B2:C4");
+  await wb.commit();
+  const s = (await read(out.bytes())).sheet("P")!;
+  assert.equal(s.pictures.length, 1);
+  assert.deepEqual([...s.pictures[0].data], [...PNG]);
+});
+
+test("streaming writer: a sheet's columns can be set once the sheets before it are written", async () => {
+  const out = sink();
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: out.stream });
+  const a = wb.addWorksheet("A");
+  const b = wb.addWorksheet("B");
+  for (let i = 1; i <= 250; i++) a.addRow([i]).commit();
+  a.commit();
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  b.columns = [{ header: "Wide", width: 40 }];
+  b.addRow(["x"]).commit();
+  await wb.commit();
+  const back = await read(out.bytes());
+  assert.equal(back.sheet("B")!.columns.get(1)?.width, 40);
+  assert.equal(back.sheet("A")!.get("A250"), 250);
+});
+
+test("a style given in columns goes to the cells made in the column later", () => {
+  const ws = new Workbook().addWorksheet("S");
+  ws.columns = [{ key: "a" }, { key: "b", style: { numFmt: "0.00", font: { italic: true } } }];
+  const row = ws.addRow({ a: 1, b: 2 });
+  assert.equal(row.getCell(2).numFmt, "0.00");
+  assert.equal(row.getCell(2).font?.italic, true);
+  assert.equal(row.getCell(1).numFmt, undefined);
+});

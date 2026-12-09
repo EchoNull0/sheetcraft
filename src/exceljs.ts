@@ -630,6 +630,14 @@ export class Row {
     return cellsByRow(this.worksheet.sheetcraft).get(this.number)?.slice() ?? [];
   }
 
+  /**
+   * In a streaming writer, write this row and the ones before it out: they can no longer be
+   * changed. Does nothing on a workbook held in memory, as with exceljs.
+   */
+  commit(): void {
+    (this.worksheet as Worksheet & { commitRow?(n: number): void }).commitRow?.(this.number);
+  }
+
   /** A cell of the row by column number, letter or column key. */
   getCell(col: number | string): Cell {
     return this.worksheet.getCell(this.number, this.worksheet.columnNumber(col));
@@ -759,8 +767,6 @@ export class Row {
     for (const c of this.#cells()) (this.worksheet.wrap(c) as Style)[k] = v;
   }
 
-  /** Nothing to do: rows are written when the workbook is. */
-  commit(): void {}
 }
 
 // ---------------------------------------------------------------- columns
@@ -998,6 +1004,12 @@ export class Worksheet {
     if (key !== undefined) this.#keys.set(key, col);
   }
 
+  /** @internal Drop what is kept for rows up to `upTo`, once a streaming writer has written them. */
+  forgetRows(upTo: number) {
+    for (const n of this.#rows.keys()) if (n <= upTo) this.#rows.delete(n);
+    for (const n of this.rowStyles.keys()) if (n <= upTo) this.rowStyles.delete(n);
+  }
+
   getRow(n: number): Row {
     if (!Number.isInteger(n) || n < 1 || n > 1048576) throw new RangeError(`row out of range: ${n}`);
     let r = this.#rows.get(n);
@@ -1177,8 +1189,9 @@ export class Worksheet {
       if (d.outlineLevel !== undefined) col.outlineLevel = d.outlineLevel;
       if (d.header !== undefined) col.header = d.header;
       if (d.style) {
+        // as exceljs: the cells there and those made later in the column take the style
         const { font, fill, border, alignment, numFmt } = d.style;
-        col.eachCell((c) => Object.assign(c, defined({ font, fill, border, alignment, numFmt })));
+        col.style = defined({ font, fill, border, alignment, numFmt });
       }
     });
   }
@@ -2723,16 +2736,24 @@ export class Workbook {
   }
   #wrap(s: core.Worksheet): Worksheet {
     let w = this.#sheets.get(s);
-    if (!w) this.#sheets.set(s, (w = new Worksheet(this, this.#nextId++, s)));
+    if (!w) this.#sheets.set(s, (w = this.makeSheet(s, this.#nextId++)));
     return w;
+  }
+  /** @internal The wrapper for a sheetcraft sheet. */
+  protected makeSheet(s: core.Worksheet, id: number): Worksheet {
+    return new Worksheet(this, id, s);
   }
 
   addWorksheet(name?: string, options: AddWorksheetOptions = {}): Worksheet {
     const ws = this.#wrap(this.#core.addSheet(name ?? `sheet${this.#nextId}`));
+    this.sheetOptions(ws, options);
+    return ws;
+  }
+  /** @internal */
+  protected sheetOptions(ws: Worksheet, options: AddWorksheetOptions) {
     if (options.state) ws.state = options.state;
     if (options.views) ws.views = options.views;
     ws.autoFilter = options.autoFilter ?? null;
-    return ws;
   }
   /** A sheet by name, or by id (1, 2, … in the order they were added or read); the first sheet with no argument. */
   getWorksheet(nameOrId?: string | number): Worksheet | undefined {
@@ -2753,5 +2774,331 @@ export class Workbook {
   }
 }
 
-const ExcelJS = { Workbook, ValueType, FormulaType, Anchor };
+
+// ---------------------------------------------------------------- streaming (stream.xlsx)
+
+/** A Node writable stream, or anything shaped like one. */
+interface NodeWritable {
+  write(chunk: Uint8Array): boolean;
+  end(cb?: () => void): unknown;
+  once(event: string, cb: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, cb: (...args: unknown[]) => void): unknown;
+}
+
+export interface StreamWorkbookWriterOptions {
+  /** Write the file here. */
+  filename?: string;
+  /** Write to this stream (ended by commit()). With neither, read the bytes from `readable`. */
+  stream?: NodeWritable;
+  /** Write cell styles. Without it, as with exceljs, cells are written unstyled and dates as mm-dd-yy. */
+  useStyles?: boolean;
+  /** Keep text in one shared table (smaller files when text repeats; it stays in memory until commit). */
+  useSharedStrings?: boolean;
+  /** Accepted for exceljs code; the compression is sheetcraft's own. */
+  zip?: unknown;
+  created?: Date;
+  modified?: Date;
+  creator?: string;
+  lastModifiedBy?: string;
+  lastPrinted?: Date;
+}
+
+/** Rows a streaming sheet holds after they are committed, before writing them out. */
+const STREAM_BATCH = 100;
+
+/**
+ * exceljs's `stream.xlsx.WorkbookWriter`: rows are written out as they are committed, so a sheet
+ * of any size needs little memory.
+ *
+ * ```ts
+ * const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: "big.xlsx" });
+ * const ws = wb.addWorksheet("Data");
+ * for (const r of rows) ws.addRow(r).commit();
+ * await wb.commit();
+ * ```
+ *
+ * Committed rows go out while the program awaits; a loop that never awaits keeps them in memory
+ * until then, as with exceljs. Sheets are written in the order they were added: the rows of a
+ * later sheet are held until the sheets before it are committed.
+ */
+export class StreamWorkbookWriter extends Workbook {
+  readonly #writer: core.WorkbookWriter;
+  readonly #useStyles: boolean;
+  /** Sheets whose sheetcraft part is not finished, in order. */
+  readonly #open: StreamWorksheetWriter[] = [];
+  #next?: core.SheetWriter;
+  #work: Promise<void> = Promise.resolve();
+  #waiting = false;
+  #error?: unknown;
+  readonly #sent: Promise<void>;
+  #committed = false;
+  /** The file's bytes, when neither `filename` nor `stream` was given. */
+  readonly readable?: ReadableStream<Uint8Array>;
+
+  constructor(options: StreamWorkbookWriterOptions = {}) {
+    super();
+    const writer = (this.#writer = new core.WorkbookWriter({ sharedStrings: !!options.useSharedStrings }));
+    this.replace(writer.workbook);
+    this.#useStyles = !!options.useStyles;
+    // as exceljs: these four always, the other properties only when set
+    this.created = options.created ?? new Date();
+    this.modified = options.modified ?? this.created;
+    this.creator = options.creator ?? "ExcelJS";
+    this.lastModifiedBy = options.lastModifiedBy ?? "ExcelJS";
+    if (options.lastPrinted) this.lastPrinted = options.lastPrinted;
+    if (options.stream || options.filename !== undefined) {
+      this.#sent = sendTo(writer.readable, options.stream, options.filename);
+      this.#sent.catch((e) => {
+        this.#error ??= e;
+        writer.abort(e);
+      });
+    } else {
+      this.readable = writer.readable;
+      this.#sent = Promise.resolve();
+    }
+  }
+
+  /** @internal */
+  protected makeSheet(s: core.Worksheet, id: number): Worksheet {
+    if (!this.#next) throw new Error("add sheets to a streaming workbook with addWorksheet()");
+    return new StreamWorksheetWriter(this, id, s, this.#next);
+  }
+
+  addWorksheet(name?: string, options: AddWorksheetOptions = {}): StreamWorksheetWriter {
+    this.#check();
+    this.#next = this.#writer.openSheet(name ?? `sheet${this.worksheets.length + 1}`);
+    const ws = this.getWorksheet(this.#next.name) as StreamWorksheetWriter;
+    this.#next = undefined;
+    this.#open.push(ws);
+    this.sheetOptions(ws, options);
+    return ws;
+  }
+
+  getWorksheet(nameOrId?: string | number): StreamWorksheetWriter | undefined {
+    return super.getWorksheet(nameOrId) as StreamWorksheetWriter | undefined;
+  }
+
+  removeWorksheet(..._args: unknown[]): void {
+    throw new Error("a streaming workbook cannot remove sheets");
+  }
+
+  #check() {
+    if (this.#error !== undefined) throw this.#error;
+    if (this.#committed) throw new Error("the workbook has been committed");
+  }
+
+  /** @internal Write out what the sheets have committed, after the work already queued. */
+  schedule(): void {
+    if (this.#error !== undefined) throw this.#error;
+    if (this.#waiting) return;
+    this.#waiting = true;
+    this.#work = this.#work.then(async () => {
+      this.#waiting = false;
+      if (this.#error === undefined) await this.#drain();
+    }).catch((e) => {
+      this.#error ??= e;
+      this.#writer.abort(e);
+    });
+  }
+
+  /**
+   * @internal Called as rows are committed: the first open sheet turns them into XML at once,
+   * which takes far less memory than the cells while they wait to be sent.
+   */
+  rowsCommitted(ws: StreamWorksheetWriter): void {
+    if (this.#open[0] !== ws || this.#error !== undefined) return;
+    const upTo = ws.rowZero - 1;
+    if (upTo - ws.flushed < STREAM_BATCH) return;
+    this.#render(ws, upTo);
+    this.schedule();
+  }
+
+  #render(ws: StreamWorksheetWriter, upTo: number) {
+    if (!this.#useStyles) this.#unstyle(ws, upTo);
+    ws.writer.render(upTo);
+    ws.flushed = upTo;
+    ws.forgetRows(upTo);
+  }
+
+  async #drain(): Promise<void> {
+    while (this.#open.length) {
+      const ws = this.#open[0];
+      // the sheet can be committed while this waits for the writer, so look once
+      const done = ws.committed;
+      if (done) {
+        if (!this.#useStyles) this.#unstyle(ws, Infinity);
+        await this.beforeWrite();
+        await ws.writer.commit();
+        ws.flushed = Infinity;
+        this.#open.shift();
+        continue;
+      }
+      if (ws.rowZero - 1 > ws.flushed) this.#render(ws, ws.rowZero - 1);
+      // nothing rendered yet: the sheet's columns and views can still change
+      if (ws.flushed > 0) await ws.writer.flush(ws.flushed);
+      // more may have come in meanwhile
+      if (!ws.committed) return;
+    }
+  }
+
+  /** As exceljs without useStyles: no cell styles, and dates as mm-dd-yy. */
+  #unstyle(ws: StreamWorksheetWriter, upTo: number) {
+    for (const [n, cells] of cellsByRow(ws.sheetcraft)) {
+      if (n > upTo) break;
+      for (const c of cells) {
+        c.style = undefined;
+        c.styleName = undefined;
+        c.numFmt = c.value instanceof Date ? "mm-dd-yy" : undefined;
+      }
+    }
+  }
+
+  /** Commit the sheets not yet committed and finish the file. */
+  async commit(): Promise<this> {
+    this.#check();
+    for (const ws of this.#open) ws.commit();
+    this.#committed = true;
+    this.schedule();
+    await this.#work;
+    if (this.#error !== undefined) throw this.#error;
+    try {
+      await this.#writer.close();
+      await this.#sent;
+    } catch (e) {
+      throw (this.#error ??= e);
+    }
+    if (this.#error !== undefined) throw this.#error;
+    return this;
+  }
+}
+
+/** Copy a web stream into a Node stream or a new file, waiting when the stream is full. */
+async function sendTo(readable: ReadableStream<Uint8Array>, stream: NodeWritable | undefined, filename: string | undefined): Promise<void> {
+  const out: NodeWritable = stream ?? ((await import("node:fs")).createWriteStream(filename!) as unknown as NodeWritable);
+  let failed: unknown;
+  let wake: (() => void) | undefined;
+  const onError = (e: unknown) => {
+    failed ??= e ?? new Error("write failed");
+    wake?.();
+  };
+  out.once("error", onError);
+  const wait = (event: string) =>
+    new Promise<void>((resolve) => {
+      wake = resolve;
+      out.once(event, () => resolve());
+    });
+  const reader = readable.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (failed !== undefined) throw failed;
+      if (done) break;
+      if (out.write(value) === false) await wait("drain");
+      if (failed !== undefined) throw failed;
+    }
+    // a file is done when closed; another stream when all is written
+    const ended = wait(stream ? "finish" : "close");
+    out.end();
+    await ended;
+    if (failed !== undefined) throw failed;
+  } catch (e) {
+    reader.cancel(e).catch(() => {});
+    throw e;
+  } finally {
+    out.removeListener?.("error", onError);
+  }
+}
+
+/**
+ * A sheet of a StreamWorkbookWriter (exceljs's WorksheetWriter). Rows are written out once
+ * committed (`row.commit()` commits the rows before it too) and can no longer be read or changed.
+ */
+export class StreamWorksheetWriter extends Worksheet {
+  /** The first row not committed. */
+  #rowZero = 1;
+  #committed = false;
+  /** @internal Rows written out so far. */
+  flushed = 0;
+
+  /** @internal */
+  constructor(
+    workbook: StreamWorkbookWriter,
+    id: number,
+    sheet: core.Worksheet,
+    /** @internal */
+    readonly writer: core.SheetWriter,
+  ) {
+    super(workbook, id, sheet);
+  }
+
+  /** @internal */
+  get rowZero(): number {
+    return this.#rowZero;
+  }
+  get committed(): boolean {
+    return this.#committed;
+  }
+
+  #open(n: number) {
+    if (n < this.#rowZero) throw new Error("Out of bounds: this row has been committed");
+    if (this.#committed) throw new Error(`${this.name}: the sheet has been committed`);
+  }
+
+  getRow(n: number): Row {
+    this.#open(n);
+    return super.getRow(n);
+  }
+  getCell(ref: string): Cell;
+  getCell(row: number, col: number | string): Cell;
+  getCell(a: string | number, b?: number | string): Cell {
+    this.#open(typeof a === "string" ? decodeAddress(a).row : a);
+    return typeof a === "string" ? super.getCell(a) : super.getCell(a, b!);
+  }
+  findRow(n: number): Row | undefined {
+    return n < this.#rowZero ? undefined : super.findRow(n);
+  }
+  get rowCount(): number {
+    return Math.max(super.rowCount, this.#rowZero - 1);
+  }
+  /** The last row not yet committed. */
+  get lastRow(): Row | undefined {
+    const n = super.rowCount;
+    return n >= this.#rowZero ? this.getRow(n) : undefined;
+  }
+
+  /** @internal Row.commit(): rows up to `n` are done. */
+  commitRow(n: number): void {
+    if (this.#committed || n < this.#rowZero) return;
+    this.#rowZero = n + 1;
+    (this.workbook as StreamWorkbookWriter).rowsCommitted(this);
+  }
+
+  /** Write out the rest of the sheet. Nothing can be added to it after this. */
+  commit(): void {
+    if (this.#committed) return;
+    this.#committed = true;
+    (this.workbook as StreamWorkbookWriter).schedule();
+  }
+
+  spliceRows(..._args: unknown[]): void {
+    throw new Error("rows cannot be inserted or deleted in a streaming sheet");
+  }
+  insertRow(..._args: unknown[]): Row {
+    throw new Error("rows cannot be inserted or deleted in a streaming sheet");
+  }
+  insertRows(..._args: unknown[]): Row[] | undefined {
+    throw new Error("rows cannot be inserted or deleted in a streaming sheet");
+  }
+  duplicateRow(..._args: unknown[]): void {
+    throw new Error("rows cannot be inserted or deleted in a streaming sheet");
+  }
+  addTable(..._args: unknown[]): Table {
+    throw new Error("tables cannot be added to a streaming sheet");
+  }
+}
+
+/** exceljs's streaming classes. */
+export const stream = { xlsx: { WorkbookWriter: StreamWorkbookWriter } };
+
+const ExcelJS = { Workbook, ValueType, FormulaType, Anchor, stream };
 export default ExcelJS;

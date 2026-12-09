@@ -55,3 +55,6 @@ jobs:
       - run: node test/exceljs-parity.mjs
         env:
           SHEETCRAFT_PYTHON: python
+      - run: node test/exceljs-stream-parity.mjs
+        env:
+          SHEETCRAFT_PYTHON: python

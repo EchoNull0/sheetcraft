@@ -205,7 +205,26 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - exceljs makes rows for cells you only give a validation, and for image corners, so its `rowCount` can be larger.
 - Inserting and removing rows (`spliceRows`, `insertRow`, `insertRows`, `duplicateRow`) works as Excel's Insert and Delete: formulas on every sheet, merges, validation, conditional formatting, the filter, tables and pictures follow the rows, where exceljs moves only values, styles and defined names. Rows given values are replaced whole, and inserted rows are blank (in exceljs an inserted row keeps the height its place had). Edits Excel refuses (splitting an array formula, deleting a table's header row alone) throw and change nothing. A table change not yet committed must be committed first, and `conditionalFormattings` arrays the edit moved are made again from the sheet, so get them again after.
 - Document properties (`creator`, `title`, `created`, `company`, …) are written as set. exceljs fills an unset `creator` and `lastModifiedBy` with "Unknown" when writing; sheetcraft leaves them out. `revision` is a number, as in exceljs; other properties, such as `identifier` and `version`, are in `workbook.sheetcraft.properties`.
-- Not there yet: page setup, inserting and removing columns, and the streaming `stream.xlsx` classes. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+- A style given in `columns` goes to the column's cells, as in exceljs, but the column itself gets no style or width in the file (exceljs writes both: Excel uses it for cells typed in later).
+- Not there yet: page setup, inserting and removing columns, and the streaming reader `stream.xlsx.WorkbookReader`. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+
+Streaming writes go through `stream.xlsx.WorkbookWriter`, as in exceljs:
+
+```ts
+const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: "big.xlsx", useStyles: true });
+const ws = wb.addWorksheet("Data");
+ws.columns = [{ header: "Id", key: "id", width: 8 }, { header: "Name", key: "name" }];
+for (const r of records) ws.addRow(r).commit();
+await wb.commit();
+```
+
+Options: `filename` or `stream` (a Node writable stream, ended by `commit()`), `useStyles`, `useSharedStrings`, and the document properties. Committed rows are turned into XML at once and their cells let go, so memory stays small; the XML goes out while the program awaits (a loop that never awaits holds it until then, as exceljs does). The same streaming program run with exceljs 4.4 writes files that exceljs, sheetcraft and openpyxl read the same ([test/exceljs-stream-parity.mjs](test/exceljs-stream-parity.mjs)). Differences:
+
+- Sheets are written in the order they were added. Any sheet can be filled at any time, but the rows of a sheet wait in memory until the sheets before it are committed.
+- Column widths and frozen panes are fixed when the sheet's first rows are written; changing them later throws at `commit()` (exceljs ignores the change).
+- Rows cannot be inserted or deleted and tables cannot be added (exceljs's writer has neither); images can be placed with `worksheet.addImage` (exceljs's writer has only background images).
+- With neither `filename` nor `stream`, the file's bytes come from `workbook.readable`, a web `ReadableStream` (exceljs keeps them in a stream of its own). Read it while writing.
+- Conditional formatting works without `useStyles` (exceljs fails, having no place for the rule's style); `useSharedStrings` is for the whole workbook, not per sheet.
 
 ### Large files
 
