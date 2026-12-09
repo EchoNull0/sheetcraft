@@ -57,8 +57,8 @@ const wide = ws.set("A7", "wide link");
 wide.hyperlink = "https://example.com/wide";
 wide.hyperlinkRange = "A7:B7";
 wb.names.push({ name: "Total", ref: "Data!$A$2:$C$2" });
-// document properties
-wb.properties = { title: "Check <&>", subject: "LibreOffice", creator: "sheetcraft test", keywords: "a, b", description: "two\nlines", created: new Date(Date.UTC(2024, 1, 29, 13, 14, 15)) };
+// document properties (LibreOffice splits keywords at commas and joins them with spaces, so one keyword)
+wb.properties = { title: "Check <&>", subject: "LibreOffice", creator: "sheetcraft test", keywords: "q3", description: "two\nlines", created: new Date(Date.UTC(2024, 1, 29, 13, 14, 15)) };
 // data validation (no effect on the CSV)
 ws.validations.push(
   { ref: "F2:F5", type: "list", formula1: '"Yes,No"', showErrorMessage: true, error: "Pick one" },
