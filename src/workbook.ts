@@ -7,6 +7,7 @@ import type { AutoFilter } from "./filter.js";
 import { buildTable, type Table, type TableOptions } from "./table.js";
 import { buildPicture, type AddPictureOptions, type Picture } from "./picture.js";
 import { owners, shiftRows } from "./rows.js";
+import type { HeaderFooter, OutlineSummary, PageMargins, PageSetup, PrintOptions, SheetView } from "./page.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -249,6 +250,23 @@ export class Worksheet {
   readonly pictures: Picture[] = [];
   /** Hidden from the tab bar; "veryHidden" can only be shown again by a macro. Undefined means visible. */
   state?: "hidden" | "veryHidden";
+  /** Color of the sheet's tab. */
+  tabColor?: Color;
+  /** Whether outline summary rows sit below and summary columns to the right of their details. */
+  outlineSummary?: OutlineSummary;
+  /** On-screen view: zoom, gridlines, headings, right to left. */
+  view?: SheetView;
+  /** Page margins in inches. */
+  margins?: PageMargins;
+  printOptions?: PrintOptions;
+  /** Paper size, orientation, scale or fit to pages. */
+  pageSetup?: PageSetup;
+  /** Text printed at the top and bottom of every page. */
+  headerFooter?: HeaderFooter;
+  /** Manual page breaks: a break after each of these rows (1-based), sorted. */
+  rowBreaks: number[] = [];
+  /** Manual page breaks after each of these columns (1-based). */
+  colBreaks: number[] = [];
 
   constructor(public name: string) {
     validateSheetName(name);

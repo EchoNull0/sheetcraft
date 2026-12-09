@@ -338,3 +338,44 @@ console.log("LibreOffice computed the formulas after inserting and deleting rows
   }
 }
 console.log("LibreOffice computed the formulas after inserting and deleting columns");
+
+// Sheet settings: LibreOffice opens the file and saves them back.
+{
+  const pwb = new Workbook();
+  const ps = pwb.addSheet("Page");
+  ps.cell("A1").value = "x";
+  ps.tabColor = { rgb: "FF3366FF" };
+  ps.view = { showGridLines: false, zoomScale: 150 };
+  ps.margins = { left: 0.5, top: 1.25 };
+  ps.pageSetup = { orientation: "landscape", paperSize: 9 };
+  ps.headerFooter = { oddHeader: "&CReport", oddFooter: "&R&P" };
+  ps.rowBreaks = [10, 20];
+  ps.colBreaks = [3];
+  const pf = join(dir, "page.xlsx");
+  writeFileSync(pf, await write(pwb));
+  const pout = join(dir, "page-resaved");
+  execFileSync("soffice", ["--headless", "--convert-to", "xlsx", "--outdir", pout, pf], { stdio: "inherit" });
+  const back = (await read(readFileSync(join(pout, "page.xlsx")))).sheet("Page");
+  const got = {
+    tab: back.tabColor?.rgb,
+    grid: back.view?.showGridLines,
+    zoom: back.view?.zoomScale,
+    left: back.margins?.left,
+    top: back.margins?.top,
+    orientation: back.pageSetup?.orientation,
+    paper: back.pageSetup?.paperSize,
+    header: back.headerFooter?.oddHeader,
+    rows: back.rowBreaks,
+    cols: back.colBreaks,
+  };
+  console.log("page settings after LibreOffice:", JSON.stringify(got));
+  const ok =
+    got.tab === "FF3366FF" && got.grid === false && got.zoom === 150 && got.left === 0.5 && got.top === 1.25 &&
+    got.orientation === "landscape" && got.paper === 9 && /Report/.test(got.header ?? "") &&
+    JSON.stringify(got.rows) === "[10,20]" && JSON.stringify(got.cols) === "[3]";
+  if (!ok) {
+    console.error("page settings were not kept");
+    process.exit(1);
+  }
+}
+console.log("LibreOffice kept the sheet settings");

@@ -977,7 +977,78 @@ def make_line_styles(spec_path, out):
     wb.save(out)
 
 
+def page_out(path):
+    wb = openpyxl.load_workbook(path)
+    out = {}
+    for ws in wb.worksheets:
+        sp = ws.sheet_properties
+        v = ws.sheet_view
+        ps = ws.page_setup
+        d = {
+            "tab": sp.tabColor.rgb if sp.tabColor is not None else None,
+            "summaryBelow": sp.outlinePr.summaryBelow if sp.outlinePr is not None else None,
+            "summaryRight": sp.outlinePr.summaryRight if sp.outlinePr is not None else None,
+            "fit": sp.pageSetUpPr.fitToPage if sp.pageSetUpPr is not None else None,
+            "grid": v.showGridLines, "headers": v.showRowColHeaders, "zeros": v.showZeros, "rtl": v.rightToLeft,
+            "zoom": v.zoomScale, "zoomNormal": v.zoomScaleNormal, "view": v.view, "selected": v.tabSelected,
+            "margins": {k: getattr(ws.page_margins, k) for k in ("left", "right", "top", "bottom", "header", "footer")},
+            "print": {k: getattr(ws.print_options, k) for k in ("horizontalCentered", "verticalCentered", "headings", "gridLines")},
+            "setup": {k: getattr(ps, k) for k in ("paperSize", "orientation", "scale", "fitToWidth", "fitToHeight", "pageOrder", "firstPageNumber", "useFirstPageNumber", "blackAndWhite", "draft", "cellComments", "errors", "copies")},
+            "hf": {
+                "oddHeader": [ws.oddHeader.left.text, ws.oddHeader.center.text, ws.oddHeader.right.text],
+                "oddFooter": [ws.oddFooter.left.text, ws.oddFooter.center.text, ws.oddFooter.right.text],
+                "evenHeader": [ws.evenHeader.left.text, ws.evenHeader.center.text, ws.evenHeader.right.text],
+                "firstFooter": [ws.firstFooter.left.text, ws.firstFooter.center.text, ws.firstFooter.right.text],
+                "differentOddEven": ws.HeaderFooter.differentOddEven, "differentFirst": ws.HeaderFooter.differentFirst,
+                "scaleWithDoc": ws.HeaderFooter.scaleWithDoc, "alignWithMargins": ws.HeaderFooter.alignWithMargins,
+            },
+            "rowBreaks": [b.id for b in ws.row_breaks.brk],
+            "colBreaks": [b.id for b in ws.col_breaks.brk],
+        }
+        out[ws.title] = d
+    print(json.dumps(out, sort_keys=True))
+
+
+def make_page(out):
+    from openpyxl.worksheet.pagebreak import Break
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Page"
+    ws["A1"] = "x"
+    ws.sheet_properties.tabColor = "FF3366"
+    ws.sheet_properties.outlinePr.summaryBelow = False
+    ws.sheet_properties.pageSetUpPr = openpyxl.worksheet.properties.PageSetupProperties(fitToPage=True)
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.zoomScale = 150
+    ws.sheet_view.rightToLeft = True
+    ws.page_margins.left = 0.5
+    ws.page_margins.top = 1.25
+    ws.print_options.horizontalCentered = True
+    ws.print_options.gridLines = True
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = 9
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.oddHeader.left.text = "Report & more"
+    ws.oddHeader.center.text = "&P of &N"
+    ws.oddFooter.right.text = "&D"
+    ws.evenHeader.center.text = "even"
+    ws.firstFooter.left.text = "first"
+    ws.HeaderFooter.differentOddEven = True
+    ws.HeaderFooter.differentFirst = True
+    ws.row_breaks.append(Break(id=10))
+    ws.row_breaks.append(Break(id=20))
+    ws.col_breaks.append(Break(id=3))
+    wb.save(out)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "page":
+        page_out(sys.argv[2])
+        sys.exit(0)
+    if sys.argv[1] == "makepage":
+        make_page(sys.argv[2])
+        sys.exit(0)
     if sys.argv[1] == "linestyles":
         line_styles_out(sys.argv[2])
         sys.exit(0)

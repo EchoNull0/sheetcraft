@@ -174,6 +174,20 @@ ws.addPicture(readFileSync("chart.png"), "J2", { width: 320, height: 200 });    
 
 At one cell a picture keeps its size and moves with the cell; over a range it is stretched to fill it and moves with its top-left cell, as a picture Excel inserts. PNG, JPEG, GIF and BMP are recognised from their bytes, and their size read from the header; other formats (`emf`, `wmf`, `tiff`, `svg`, `webp`) need `{ type, width, height }`. Pictures read from a file are in `ws.pictures` with their bytes, format, name, alt text and `anchor`, which can be changed or removed: `{ type: "twoCell", from, to, editAs }`, `{ type: "oneCell", from, width, height }` or `{ type: "absolute", x, y, width, height }`. Corners are a cell (1-based) and an offset into it; offsets and sizes are in EMU (`EMU_PER_PIXEL` = 9525). Charts and shapes in the same drawing are kept, in their place among the pictures. A picture as read also keeps its cropping, effects and link while its bytes stay the same. Equal images are stored once.
 
+### Sheet view, page setup and printing
+
+```ts
+ws.tabColor = { rgb: "FF3366FF" };
+ws.view = { showGridLines: false, zoomScale: 125 };
+ws.margins = { left: 0.5, right: 0.5 };                  // inches; the rest are Excel's Normal margins
+ws.pageSetup = { orientation: "landscape", paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
+ws.printOptions = { horizontalCentered: true, gridLines: true };
+ws.headerFooter = { oddHeader: "&L&A&CQuarterly report&RPage &P of &N", oddFooter: "&D" };
+ws.rowBreaks = [20, 40];                                  // a page break after row 20 and after row 40
+```
+
+These are plain objects, read from a file and written as they are; set one to `undefined` to remove it. `ws.view` is how the sheet looks on screen (`showGridLines`, `showRowColHeaders`, `showZeros`, `rightToLeft`, `zoomScale`, `view`: `"normal"`, `"pageBreakPreview"` or `"pageLayout"`, `tabSelected`, …); `ws.pageSetup` takes `paperSize` (Excel's number, 9 is A4), `orientation`, `scale`, `fitToPage` with `fitToWidth` and `fitToHeight` (0 is "as many as needed"), `pageOrder`, `firstPageNumber` and the rest of the page setup. Header and footer text uses Excel's codes (`&L &C &R` for the parts, `&P` page, `&N` pages, `&D` date, `&A` sheet name); `differentFirst` and `differentOddEven` switch on the first-page and even-page texts. Values Excel would refuse (a zoom of 5, a negative margin, a header over 255 characters) throw when the file is written. Settings sheetcraft does not model, such as a custom sheet view or `codeName`, stay as they were; the printer settings a file carries (the machine's driver data) are dropped. Print areas and titles are defined names (`_xlnm.Print_Area`) and are not modelled yet.
+
 ### Document properties
 
 ```ts
@@ -219,7 +233,7 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - Inserting and removing rows (`spliceRows`, `insertRow`, `insertRows`, `duplicateRow`) works as Excel's Insert and Delete: formulas on every sheet, merges, validation, conditional formatting, the filter, tables and pictures follow the rows, where exceljs moves only values, styles and defined names. Rows given values are replaced whole, and inserted rows are blank (in exceljs an inserted row keeps the height its place had). Edits Excel refuses (splitting an array formula, deleting a table's header row alone) throw and change nothing. A table change not yet committed must be committed first, and `conditionalFormattings` arrays the edit moved are made again from the sheet, so get them again after.
 - Document properties (`creator`, `title`, `created`, `company`, …) are written as set. exceljs fills an unset `creator` and `lastModifiedBy` with "Unknown" when writing; sheetcraft leaves them out. `revision` is a number, as in exceljs; other properties, such as `identifier` and `version`, are in `workbook.sheetcraft.properties`.
 - A style set on a row or column is written as the row's or column's own format, as in exceljs, and read back as one; a loaded cell with no format of its own takes its row's and column's, as exceljs does. A column with a style and no width keeps Excel's default width (exceljs writes 9), and a styled row with no cells is written (exceljs leaves it out).
-- Not there yet: page setup, and inserting and removing columns (`spliceColumns`; the sheetcraft `ws.insertColumns` and `ws.deleteColumns` exist). Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+- Not there yet: page setup, views and tab color through exceljs's own names (`pageSetup`, `headerFooter`, `views`, `properties.tabColor`); the sheetcraft ones (`ws.pageSetup`, `ws.view`, `ws.tabColor`, …) exist. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
 
 Streaming writes go through `stream.xlsx.WorkbookWriter`, as in exceljs:
 
@@ -328,6 +342,8 @@ Tables: name, range, header and totals rows, column names, totals functions and 
 Editing an existing file keeps what sheetcraft does not model: charts, chartsheets, shapes and text boxes, Excel 2010 conditional formatting extensions (data bar fill and axis settings, newer icon sets), colour and icon filters, the sort state, print settings, headers and footers, sheet view settings (zoom, gridlines, tab color), pivot tables, the theme and custom document properties. They are written back as they were read, so they are not updated when you change cells: a chart still points at the same range, also after rows are inserted or deleted (it moves with its rows, but its data range does not). Hidden sheets (`ws.state`) and the workbook's default font (`wb.defaultFont`) are read and written.
 
 Not kept yet: phonetic guides (furigana) in text, threaded comments, form controls on a sheet that also has notes. A named style is written as covering every kind of formatting, so which parts of it Excel applies (only font and fill, say) is not kept.
+
+Sheet view and printing: tab color, zoom, gridlines and headings, margins, paper size, orientation, fit to pages, headers and footers, manual page breaks.
 
 Document properties: title, author, dates, company and the rest of File ▸ Info (`wb.properties`).
 

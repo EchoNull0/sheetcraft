@@ -1,6 +1,7 @@
 import { appXml, checkProperties, coreXml } from "./props.js";
 import { CellError, type Cell, type CellValue, type TextRun, type ColumnInfo, type DataValidation, type DefinedName, type RowInfo, type Workbook, type Worksheet } from "./workbook.js";
 import { decodeRange, encodeAddress, encodeRange, type Range } from "./address.js";
+import { settingsXml, viewAttrs } from "./page.js";
 import { escapeAttr, escapeText, kid, kids, type XmlElement } from "./xml.js";
 import { conditionalFormatsXml, dxfXml, readDxf, type CfStyle } from "./cf.js";
 import { builtinId, dateToSerial } from "./numfmt.js";
@@ -304,7 +305,7 @@ function sheetViewsXml(ws: Worksheet, src?: SheetSource): string {
   const f = ws.freeze;
   const frozen = !!f && !!(f.rows || f.cols);
   const v = src?.view;
-  if (!v && !frozen) return "";
+  if (!v && !frozen && !ws.view) return "";
   let inner = "";
   if (frozen) {
     for (const [k, n] of Object.entries(f!)) if (!Number.isInteger(n) || n < 0) throw new Error(`${ws.name}: bad freeze ${k}: ${n}`);
@@ -315,7 +316,7 @@ function sheetViewsXml(ws: Worksheet, src?: SheetSource): string {
     const tl = encodeAddress(f!.rows + 1, f!.cols + 1);
     inner = `<pane${a} topLeftCell="${tl}" activePane="${pane}" state="frozen"/><selection pane="${pane}" activeCell="${tl}" sqref="${tl}"/>`;
   }
-  if (!v) return `<sheetViews><sheetView workbookViewId="0">${inner}</sheetView></sheetViews>`;
+  if (!v) return `<sheetViews><sheetView${viewAttrs(ws, undefined)}${inner ? `>${inner}</sheetView>` : "/>"}</sheetViews>`;
   // Keep the source view's settings (zoom, gridlines, …). Its pane survives only if it was a split
   // rather than a freeze and we are not freezing; otherwise only selections of the plain view stay.
   const ns = src!.ns;
@@ -328,8 +329,7 @@ function sheetViewsXml(ws: Worksheet, src?: SheetSource): string {
       if (!frozen && (keepPane || (c.attrs.pane ?? "topLeft") === "topLeft")) inner += serialize(c, ns);
     } else inner += serialize(c, ns);
   }
-  let a = "";
-  for (const k in v.attrs) a += ` ${k}="${escA(v.attrs[k])}"`;
+  const a = viewAttrs(ws, v);
   const views = kids(src!.root, "sheetViews")[0];
   const others = views ? kids(views, "sheetView").slice(1).map((o) => serialize(o, ns)).join("") : "";
   return `<sheetViews>${inner ? `<sheetView${a}>${inner}</sheetView>` : `<sheetView${a}/>`}${others}</sheetViews>`;
@@ -434,6 +434,7 @@ export function sheetFrame(
   const tables = o.tables ?? 0;
   const keptBase = tableBase + tables + (o.drawing ? 1 : 0);
   const gen: Record<string, string> = {
+    ...settingsXml({ ws, root: src?.root }, (e) => serialize(e, src?.ns ?? new Map())),
     dimension: o.dimension ? `<dimension ref="${o.dimension}"/>` : "",
     sheetViews: sheetViewsXml(ws, src),
     sheetFormatPr: ((el) => (el ? serialize(el, src?.ns ?? new Map()) : ""))(

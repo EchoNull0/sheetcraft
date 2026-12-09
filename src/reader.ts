@@ -12,6 +12,7 @@ import { captureBook, captureChartsheet, captureSheet, readPkg, relType, relsFor
 import { readTables } from "./table.js";
 import { readAutoFilter } from "./filter.js";
 import { readPictures } from "./picture.js";
+import { readSettings } from "./page.js";
 
 const dec = new TextDecoder();
 /** Characters of sheet XML parsed per step. */
@@ -385,6 +386,7 @@ export function readLayout(doc: XmlElement, ws: Worksheet, ctx: CellContext) {
     const rows = Number(pane.attrs.ySplit ?? 0), cols = Number(pane.attrs.xSplit ?? 0);
     if (rows || cols) ws.freeze = { rows, cols };
   }
+  Object.assign(ws, { tabColor: undefined, outlineSummary: undefined, view: undefined, margins: undefined, printOptions: undefined, pageSetup: undefined, headerFooter: undefined }, readSettings(doc));
   const mc = kid(doc, "mergeCells");
   for (const m of mc ? kids(mc, "mergeCell") : []) if (m.attrs.ref) ws.merges.push(encodeRange(decodeRange(m.attrs.ref)));
   ws.conditionalFormats.push(...readConditionalFormats(doc, ctx.dxfs));

@@ -191,7 +191,7 @@ test("a split (not frozen) pane is kept; the workbook view never points past the
   back.removeSheet("B");
   const files = await readZip(await write(back));
   const sheet = dec.decode(files.get("xl/worksheets/sheet1.xml")!);
-  assert.ok(sheet.includes(`<sheetView workbookViewId="0" zoomScale="120"><pane xSplit="2000" ySplit="1000"`), sheet);
+  assert.ok(sheet.includes(`<sheetView zoomScale="120" workbookViewId="0"><pane xSplit="2000" ySplit="1000"`), sheet);
   assert.ok(sheet.includes(`<selection pane="bottomRight"`));
   const book = dec.decode(files.get("xl/workbook.xml")!);
   assert.ok(book.includes("<bookViews><workbookView/></bookViews>"), book);
