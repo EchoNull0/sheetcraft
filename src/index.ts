@@ -14,7 +14,7 @@ export { WorkbookReader, type RowData, type ReadSource } from "./readstream.js";
 export type { ByteSource } from "./zip.js";
 export type { PrintTitles } from "./print.js";
 export type { SheetView, PageMargins, PrintOptions, PageSetup, HeaderFooter, OutlineSummary, SheetProtection } from "./page.js";
-export { sheetPasswordHash } from "./page.js";
+export { sheetPasswordHash, sheetPasswordSha512 } from "./page.js";
 export type { DocumentProperties } from "./props.js";
 export { dateToSerial, serialToDate, isDateFormat } from "./numfmt.js";
 

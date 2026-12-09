@@ -234,6 +234,28 @@ function build(lib, { strict = false } = {}) {
   cl.spliceColumns(5, 1);
   cl.spliceColumns(1, 1, ["rep", 7, 8, 9, 10, 11]);
   cl.spliceColumns(3, 2, ["m", 5]);
+
+  // Sheet settings: printing, header and footer, tab colour, views, protection, page breaks.
+  const st = wb.addWorksheet("Setup", {
+    properties: { tabColor: { argb: "FF00FF00" } },
+    views: [{ state: "normal", showGridLines: false, zoomScale: 85, rightToLeft: true }],
+    pageSetup: { orientation: "landscape", paperSize: 9, fitToWidth: 2, fitToHeight: 0, horizontalCentered: true },
+  });
+  for (let r = 1; r <= 40; r++) st.addRow([r, `row ${r}`]);
+  Object.assign(st.pageSetup, { printArea: "A1:F40", printTitlesRow: "1:2", printTitlesColumn: "A:B", firstPageNumber: 3, cellComments: "atEnd", showGridLines: true, showRowColHeaders: true, scale: 80 });
+  st.pageSetup.margins = { left: 0.5, right: 0.6, top: 1, bottom: 1.1, header: 0.4, footer: 0.45 };
+  st.headerFooter.oddHeader = "&CQuarterly <&> report";
+  st.headerFooter.oddFooter = "&LPage &P of &N";
+  st.headerFooter.differentFirst = true;
+  st.headerFooter.firstHeader = "&CFirst page";
+  st.properties.outlineProperties = { summaryBelow: false, summaryRight: true };
+  st.getRow(10).addPageBreak();
+  st.getRow(20).addPageBreak();
+  st.protect(undefined, { formatCells: true, insertRows: true, selectLockedCells: false, objects: false });
+  const sv = wb.addWorksheet("Views", { views: [{ state: "frozen", xSplit: 1, ySplit: 2, showRowColHeaders: false, style: "pageBreakPreview", zoomScaleNormal: 90 }], pageSetup: { fitToWidth: 1, fitToHeight: 1, scale: 120 } });
+  sv.getCell("A1").value = "x";
+  sv.pageSetup.copies = 2;
+  sv.headerFooter = { oddFooter: "&RTotal", differentOddEven: true, evenFooter: "&REven" };
   return wb;
 }
 
@@ -257,9 +279,16 @@ const cfFix = (list) =>
     }),
   }));
 
+/** What exceljs fills in for a view read from a file. */
+const VIEW_DEFAULTS = { rightToLeft: false, showGridLines: true, showRowColHeaders: true, zoomScale: 100, zoomScaleNormal: 100 };
+
+/** exceljs fills these in for a pageSetup read from a file; sheetcraft leaves out what the file does not say. */
+const PS_DEFAULTS = { copies: 1, firstPageNumber: 1, horizontalCentered: false, verticalCentered: false, showGridLines: false, showRowColHeaders: false };
+const dropDefaults = (defaults, o) => Object.fromEntries(Object.entries(o).filter(([k, v]) => defaults[k] !== v));
+
 /** Everything the test looks at, as one comparable object. */
 const PROPS = ["creator", "lastModifiedBy", "created", "modified", "lastPrinted", "title", "subject", "keywords", "category", "description", "company", "manager", "language", "revision", "contentStatus"];
-function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
+function probe(wb, { styleFix = tidy, valueFix = (v) => v, breaks = false } = {}) {
   const out = {};
   // Built-in names left out: exceljs reads the hidden _xlnm._FilterDatabase that sheetcraft writes
   // for a filtered sheet (as Excel and openpyxl do) as one of its own names; sheetcraft does not.
@@ -295,6 +324,17 @@ function probe(wb, { styleFix = tidy, valueFix = (v) => v } = {}) {
       };
     }
     p.autoFilter = json(ws.autoFilter);
+    // exceljs writes a pageSetup and margins for every sheet, sheetcraft only what was set, so
+    // read back they differ for sheets nothing was set on
+    const ps = ws.pageSetup;
+    if (["Setup", "Views"].includes(ws.name)) p.pageSetup = json(dropDefaults(PS_DEFAULTS, Object.fromEntries(["orientation", "paperSize", "scale", "fitToPage", "fitToWidth", "fitToHeight", "pageOrder", "blackAndWhite", "draft", "cellComments", "errors", "firstPageNumber", "copies", "horizontalCentered", "verticalCentered", "showRowColHeaders", "showGridLines", "printArea", "printTitlesRow", "printTitlesColumn"].map((k) => [k, ps[k]]))));
+    if (ps && ws.name === "Setup") p.margins = json(ps.margins);
+    p.headerFooter = json(Object.fromEntries(["differentFirst", "differentOddEven", "oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"].map((k) => [k, k.startsWith("different") ? !!ws.headerFooter?.[k] : (ws.headerFooter?.[k] ?? null)])));
+    p.tabColor = json(ws.properties.tabColor);
+    p.outline = json(ws.properties.outlineProperties);
+    p.protection = json(ws.sheetProtection ?? null);
+    if (breaks) p.rowBreaks = json((ws.rowBreaks ?? []).map((b) => b.id)); // exceljs does not read page breaks from a file
+    p.viewSettings = json((ws.views ?? []).map((v) => Object.fromEntries(["state", "xSplit", "ySplit", "rightToLeft", "showGridLines", "showRowColHeaders", "zoomScale", "zoomScaleNormal", "style"].map((k) => [k, k.endsWith("Split") ? v[k] || undefined : v[k] === VIEW_DEFAULTS[k] ? undefined : v[k]]))));
     p.cf = cfFix(tidy(ws.conditionalFormattings) ?? []);
     p.images = ws.getImages().map((i) => [i.imageId, i.range.tl.model, i.range.br?.model, i.range.ext, i.range.editAs, wb.getImage(i.imageId).extension]);
     p.columns = ws.columns.map((c) => [c.number, c.letter, c.width, c.hidden]);
@@ -350,7 +390,7 @@ function compare(label, a, b, expected = EXTRA_ROWS) {
 const COLS_IN_MEMORY = [".Cols.counts", ".Cols.rows", ".Cols.columns"];
 
 // Probing makes cells (getCell does), so the files are written from fresh builds.
-compare("in memory", probe(build(theirs)), probe(build(ours)), [...EXTRA_ROWS, ".Extras.cells.D12.validation", ".Extras.cells.E13.validation", ...COLS_IN_MEMORY]);
+compare("in memory", probe(build(theirs), { breaks: true }), probe(build(ours), { breaks: true }), [...EXTRA_ROWS, ".Extras.cells.D12.validation", ".Extras.cells.E13.validation", ...COLS_IN_MEMORY]);
 
 const fileTheirs = join(dir, "exceljs.xlsx");
 const fileOurs = join(dir, "sheetcraft.xlsx");
@@ -445,6 +485,17 @@ if (PY) {
   const [ft, fo] = [filters(strictTheirs), filters(strictOurs)];
   compare("openpyxl reads the autoFilters of both files the same", noNames(ft), noNames(fo));
   compare("…and sheetcraft's file names each filter range", [fo.Third.names, fo.Formats.names], [{ _FilterDatabase: "Third!$B$1:$D$6" }, { _FilterDatabase: "Formats!$A$1:$D$1" }]);
+  const page = (f) => {
+    const r = spawnSync(PY, ["-I", ORACLE, "page", f], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const [pt, po] = [page(strictTheirs), page(strictOurs)];
+  // exceljs writes the page breaks of a sheet it built; openpyxl reads them from both files
+  compare("openpyxl reads the Setup sheet of both files the same", pt.Setup, po.Setup, [".Setup.zoomNormal"]);
+  // exceljs always writes margins and an orientation, sheetcraft only what was set
+  const viewsOf = ({ grid, headers, zoom, zoomNormal, view, hf, rowBreaks, setup }) => ({ grid, headers, zoom, zoomNormal, view, hf, rowBreaks, copies: setup.copies, scale: setup.scale });
+  compare("openpyxl reads the Views sheet of both files the same", viewsOf(pt.Views), viewsOf(po.Views));
   const pics = (f) => {
     const r = spawnSync(PY, ["-I", ORACLE, "pics", f], { encoding: "utf8" });
     if (r.status !== 0) throw new Error(r.stderr);

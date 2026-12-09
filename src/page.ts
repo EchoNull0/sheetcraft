@@ -134,6 +134,46 @@ export function sheetPasswordHash(password: string): string {
   return h.toString(16).toUpperCase().padStart(4, "0");
 }
 
+/**
+ * Excel's modern sheet password hash (SHA-512 with a salt and spin count), as the attributes
+ * sheetProtection stores: { algorithmName, hashValue, saltValue, spinCount }. Uses Web Crypto, so
+ * it is async and needs `globalThis.crypto` (Node 20+, browsers). `salt` is random unless given.
+ */
+export async function sheetPasswordSha512(
+  password: string,
+  options: { salt?: Uint8Array; spinCount?: number } = {},
+): Promise<{ algorithmName: "SHA-512"; hashValue: string; saltValue: string; spinCount: number }> {
+  const spinCount = options.spinCount ?? 100000;
+  if (!Number.isInteger(spinCount) || spinCount < 0 || spinCount > 10_000_000) throw new Error(`invalid spinCount: ${spinCount}`);
+  const salt = options.salt ?? globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const pw = new Uint8Array(password.length * 2);
+  for (let i = 0; i < password.length; i++) {
+    const c = password.charCodeAt(i);
+    pw[2 * i] = c & 0xff;
+    pw[2 * i + 1] = c >> 8;
+  }
+  const sha = async (data: Uint8Array) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-512", data as BufferSource));
+  const cat = (a: Uint8Array, b: Uint8Array) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a);
+    out.set(b, a.length);
+    return out;
+  };
+  let key = await sha(cat(salt, pw));
+  const it = new Uint8Array(4);
+  const dv = new DataView(it.buffer);
+  for (let i = 0; i < spinCount; i++) {
+    dv.setUint32(0, i, true);
+    key = await sha(cat(key, it));
+  }
+  const b64 = (b: Uint8Array) => {
+    let s = "";
+    for (const x of b) s += String.fromCharCode(x);
+    return btoa(s);
+  };
+  return { algorithmName: "SHA-512", hashValue: b64(key), saltValue: b64(salt), spinCount };
+}
+
 type Kind = "b" | "n" | "s";
 type Spec = Record<string, Kind>;
 

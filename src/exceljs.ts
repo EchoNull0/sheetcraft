@@ -9,6 +9,7 @@ import { cellsByRow, putCells, validateSheetName } from "./workbook.js";
 import { colToName, decodeAddress, decodeRange, encodeAddress, encodeRange, MAX_COLS, MAX_ROWS, nameToCol, rangesOverlap } from "./address.js";
 import { translateFormula } from "./formula.js";
 import { totalsFormula } from "./table.js";
+import * as sheetSettings from "./exceljs-sheet.js";
 
 // ---------------------------------------------------------------- types, as exceljs names them
 
@@ -152,7 +153,90 @@ export interface WorksheetView {
   xSplit?: number;
   ySplit?: number;
   topLeftCell?: string;
+  rightToLeft?: boolean;
+  tabSelected?: boolean;
+  showRuler?: boolean;
+  showRowColHeaders?: boolean;
+  showGridLines?: boolean;
+  zoomScale?: number;
+  zoomScaleNormal?: number;
+  /** "pageBreakPreview" or "pageLayout". */
+  style?: "pageBreakPreview" | "pageLayout";
   [other: string]: unknown;
+}
+
+export interface PageSetupSettings {
+  margins?: { left?: number; right?: number; top?: number; bottom?: number; header?: number; footer?: number };
+  orientation?: "portrait" | "landscape";
+  paperSize?: number;
+  scale?: number;
+  fitToPage?: boolean;
+  fitToWidth?: number;
+  fitToHeight?: number;
+  pageOrder?: "downThenOver" | "overThenDown";
+  blackAndWhite?: boolean;
+  draft?: boolean;
+  cellComments?: "None" | "atEnd" | "asDisplayed";
+  errors?: "displayed" | "blank" | "dash" | "NA";
+  firstPageNumber?: number;
+  copies?: number;
+  horizontalDpi?: number;
+  verticalDpi?: number;
+  horizontalCentered?: boolean;
+  verticalCentered?: boolean;
+  showRowColHeaders?: boolean;
+  showGridLines?: boolean;
+  /** "A1:G20", several joined with "&". */
+  printArea?: string;
+  /** "1:3" */
+  printTitlesRow?: string;
+  /** "A:C" */
+  printTitlesColumn?: string;
+}
+
+export interface HeaderFooterSettings {
+  differentFirst?: boolean;
+  differentOddEven?: boolean;
+  oddHeader?: string | null;
+  oddFooter?: string | null;
+  evenHeader?: string | null;
+  evenFooter?: string | null;
+  firstHeader?: string | null;
+  firstFooter?: string | null;
+}
+
+export interface WorksheetProperties {
+  tabColor?: Color;
+  outlineProperties?: { summaryBelow?: boolean; summaryRight?: boolean };
+  outlineLevelRow?: number;
+  outlineLevelCol?: number;
+  defaultRowHeight?: number;
+  defaultColWidth?: number;
+  dyDescent?: number;
+}
+
+/** exceljs's flags: true means the action is allowed on the protected sheet. */
+export interface SheetProtectionSettings {
+  sheet?: boolean;
+  objects?: boolean;
+  scenarios?: boolean;
+  selectLockedCells?: boolean;
+  selectUnlockedCells?: boolean;
+  formatCells?: boolean;
+  formatColumns?: boolean;
+  formatRows?: boolean;
+  insertColumns?: boolean;
+  insertRows?: boolean;
+  insertHyperlinks?: boolean;
+  deleteColumns?: boolean;
+  deleteRows?: boolean;
+  sort?: boolean;
+  autoFilter?: boolean;
+  pivotTables?: boolean;
+  algorithmName?: string;
+  hashValue?: string;
+  saltValue?: string;
+  spinCount?: number;
 }
 
 export interface Column$Definition {
@@ -172,6 +256,9 @@ export type AutoFilterValue = string | { from: AutoFilterCorner; to: AutoFilterC
 export interface AddWorksheetOptions {
   state?: "visible" | "hidden" | "veryHidden";
   views?: WorksheetView[];
+  properties?: WorksheetProperties;
+  pageSetup?: PageSetupSettings;
+  headerFooter?: HeaderFooterSettings;
   autoFilter?: AutoFilterValue | null;
   [other: string]: unknown;
 }
@@ -628,6 +715,15 @@ export class Row {
   #cells(): core.Cell[] {
     // a copy: cells made while going through these join the index's own list
     return cellsByRow(this.worksheet.sheetcraft).get(this.number)?.slice() ?? [];
+  }
+
+  /** A page break after this row (exceljs's addPageBreak; the column arguments are ignored). */
+  addPageBreak(_left?: number, _right?: number): void {
+    const b = this.worksheet.sheetcraft.rowBreaks;
+    if (!b.includes(this.number)) {
+      b.push(this.number);
+      b.sort((x, y) => x - y);
+    }
   }
 
   /**
@@ -1436,12 +1532,96 @@ export class Worksheet {
   /** Sheet views; the first one's frozen panes are kept (`{ state: "frozen", xSplit, ySplit }`). */
   get views(): WorksheetView[] {
     const f = this.sheetcraft.freeze;
-    if (!f || (f.rows === 0 && f.cols === 0)) return [];
-    return [{ state: "frozen", xSplit: f.cols, ySplit: f.rows, topLeftCell: encodeAddress(f.rows + 1, f.cols + 1) }];
+    const frozen = f && (f.rows !== 0 || f.cols !== 0);
+    const sv = this.sheetcraft.view;
+    if (!frozen && !sv) return [];
+    const v: WorksheetView = { state: frozen ? "frozen" : "normal" };
+    if (frozen) Object.assign(v, { xSplit: f.cols, ySplit: f.rows, topLeftCell: encodeAddress(f.rows + 1, f.cols + 1) });
+    if (sv) {
+      if (sv.rightToLeft !== undefined) v.rightToLeft = sv.rightToLeft;
+      if (sv.tabSelected !== undefined) v.tabSelected = sv.tabSelected;
+      if (sv.showRuler !== undefined) v.showRuler = sv.showRuler;
+      if (sv.showRowColHeaders !== undefined) v.showRowColHeaders = sv.showRowColHeaders;
+      if (sv.showGridLines !== undefined) v.showGridLines = sv.showGridLines;
+      if (sv.zoomScale !== undefined) v.zoomScale = sv.zoomScale;
+      if (sv.zoomScaleNormal !== undefined) v.zoomScaleNormal = sv.zoomScaleNormal;
+      if (sv.view !== undefined && sv.view !== "normal") v.style = sv.view;
+      if (!frozen && sv.topLeftCell !== undefined) v.topLeftCell = sv.topLeftCell;
+    }
+    return [v];
   }
   set views(views: WorksheetView[]) {
     const v = views?.[0];
     this.sheetcraft.freeze = v?.state === "frozen" && (v.xSplit || v.ySplit) ? { rows: v.ySplit ?? 0, cols: v.xSplit ?? 0 } : undefined;
+    // what exceljs writes: only the settings that differ from Excel's defaults
+    const sv: core.SheetView = {};
+    if (v) {
+      if (v.rightToLeft === true) sv.rightToLeft = true;
+      if (v.tabSelected) sv.tabSelected = true;
+      if (v.showRuler === false) sv.showRuler = false;
+      if (v.showRowColHeaders === false) sv.showRowColHeaders = false;
+      if (v.showGridLines === false) sv.showGridLines = false;
+      if (typeof v.zoomScale === "number") sv.zoomScale = v.zoomScale;
+      if (typeof v.zoomScaleNormal === "number") sv.zoomScaleNormal = v.zoomScaleNormal;
+      if (v.style === "pageBreakPreview" || v.style === "pageLayout") sv.view = v.style;
+      if (v.state !== "frozen" && typeof v.topLeftCell === "string") sv.topLeftCell = v.topLeftCell;
+    }
+    this.sheetcraft.view = Object.keys(sv).length ? sv : undefined;
+  }
+
+  /** Printing: paper, orientation, scale, margins, print area and titles. Assign an object to replace it all. */
+  get pageSetup(): PageSetupSettings {
+    return sheetSettings.pageSetupObject(this.sheetcraft) as PageSetupSettings;
+  }
+  set pageSetup(v: PageSetupSettings | undefined) {
+    sheetSettings.assignPageSetup(this.sheetcraft, v);
+  }
+  /** @internal */
+  setPageSetupOption(v: PageSetupSettings | undefined) {
+    sheetSettings.assignPageSetup(this.sheetcraft, v, true);
+  }
+  /** Header and footer text with Excel's codes (&L &C &R &P &N …); missing text is null. */
+  get headerFooter(): HeaderFooterSettings {
+    return sheetSettings.headerFooterObject(this.sheetcraft) as HeaderFooterSettings;
+  }
+  set headerFooter(v: HeaderFooterSettings | undefined) {
+    sheetSettings.assignHeaderFooter(this.sheetcraft, v);
+  }
+  readonly #local: sheetSettings.PropertiesLocal = { defaultRowHeight: 15, dyDescent: 55 };
+  /** tabColor, outlineProperties and the outline depths; defaultRowHeight, defaultColWidth and dyDescent are remembered but not written. */
+  get properties(): WorksheetProperties {
+    return sheetSettings.propertiesObject(this.sheetcraft, this.#local, toColor, fromColor) as WorksheetProperties;
+  }
+  set properties(v: WorksheetProperties | undefined) {
+    sheetSettings.assignProperties(this.sheetcraft, v, this.properties as Record<string, unknown>);
+  }
+  /** Row page breaks as exceljs lists them: a break after row `id`. */
+  get rowBreaks(): { id: number; max: number; man: number }[] {
+    return this.sheetcraft.rowBreaks.map((id) => ({ id, max: MAX_COLS, man: 1 }));
+  }
+  /** Sheet protection in exceljs's terms (true = the action is allowed), or null. */
+  get sheetProtection(): SheetProtectionSettings | null {
+    return sheetSettings.fromSheetProtection(this.sheetcraft.protection) as SheetProtectionSettings | null;
+  }
+  set sheetProtection(v: SheetProtectionSettings | null | undefined) {
+    this.sheetcraft.protection = sheetSettings.toSheetProtection(v as Record<string, unknown> | null | undefined);
+  }
+  /**
+   * Protects the sheet. With a password it stores Excel's SHA-512 hash (salted, `spinCount` rounds,
+   * 100000 by default), which takes a moment, so this returns a promise. `options` are exceljs's:
+   * `{ formatCells: true }` allows that action.
+   */
+  async protect(password?: string, options: SheetProtectionSettings & { spinCount?: number } = {}): Promise<void> {
+    const { spinCount, ...flags } = options;
+    const prot = sheetSettings.toSheetProtection({ sheet: true, ...flags }) ?? {};
+    if (password) {
+      const n = spinCount === undefined ? undefined : Number.isFinite(spinCount) ? Math.round(Math.max(0, spinCount)) : 100000;
+      Object.assign(prot, await core.sheetPasswordSha512(password, { spinCount: n }));
+    }
+    this.sheetcraft.protection = prot;
+  }
+  unprotect(): void {
+    this.sheetcraft.protection = undefined;
   }
 }
 
@@ -2851,6 +3031,9 @@ export class Workbook {
   protected sheetOptions(ws: Worksheet, options: AddWorksheetOptions) {
     if (options.state) ws.state = options.state;
     if (options.views) ws.views = options.views;
+    if (options.properties) ws.properties = options.properties;
+    if (options.pageSetup) ws.setPageSetupOption(options.pageSetup);
+    if (options.headerFooter) ws.headerFooter = options.headerFooter;
     ws.autoFilter = options.autoFilter ?? null;
   }
   /** A sheet by name, or by id (1, 2, … in the order they were added or read); the first sheet with no argument. */
