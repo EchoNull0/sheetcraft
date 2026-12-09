@@ -764,3 +764,17 @@ test("document properties: exceljs defaults, kept in the sheetcraft workbook, wr
   assert.equal(back.created, undefined);
   assert.equal(back.company, undefined);
 });
+
+test("adding rows one by one takes time in proportion to the rows", () => {
+  const time = (n: number) => {
+    const ws = new Workbook().addWorksheet("A");
+    const t = performance.now();
+    for (let i = 0; i < n; i++) ws.addRow([i, `x${i}`, i * 2, true]).getCell(2).font = { bold: i % 2 === 0 };
+    assert.equal(ws.rowCount, n);
+    return performance.now() - t;
+  };
+  time(2000);
+  // when each row looked through all cells, 40000 rows took over 50 times as long as 5000
+  const small = time(5000), big = time(40000);
+  assert.ok(big < small * 25 + 200, `5000 rows ${small.toFixed(0)} ms, 40000 rows ${big.toFixed(0)} ms`);
+});

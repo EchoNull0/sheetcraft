@@ -626,7 +626,8 @@ export class Row {
   ) {}
 
   #cells(): core.Cell[] {
-    return cellsByRow(this.worksheet.sheetcraft).get(this.number) ?? [];
+    // a copy: cells made while going through these join the index's own list
+    return cellsByRow(this.worksheet.sheetcraft).get(this.number)?.slice() ?? [];
   }
 
   /** A cell of the row by column number, letter or column key. */

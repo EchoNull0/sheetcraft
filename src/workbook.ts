@@ -246,6 +246,7 @@ export class Worksheet {
       c = new Cell(row, col);
       this.map.set(k, c);
       this.version++;
+      indexAdd(this, c);
     }
     return c;
   }
@@ -375,9 +376,7 @@ export class Worksheet {
   }
 
   get lastRow(): number {
-    let m = 0;
-    for (const c of this.map.values()) if (c.row > m) m = c.row;
-    return m;
+    return rowIndex(this).last;
   }
 
   /** Used range as A1 reference, or undefined if empty. */
@@ -427,21 +426,54 @@ export function takeCells(ws: Worksheet, lastRow: number): Cell[] {
   return out.sort((a, b) => a.row - b.row || a.col - b.col);
 }
 
-const rowIndexes = new WeakMap<Worksheet, { version: number; rows: Map<number, Cell[]> }>();
+interface RowIndex {
+  version: number;
+  rows: Map<number, Cell[]>;
+  /** The highest row number with a cell. */
+  last: number;
+}
+const rowIndexes = new WeakMap<Worksheet, RowIndex>();
 
-/** The sheet's cells by row, each row's cells by column; rebuilt only after cells are added or removed. */
-export function cellsByRow(ws: Worksheet): Map<number, Cell[]> {
+function rowIndex(ws: Worksheet): RowIndex {
   const v = ws["version"];
   const known = rowIndexes.get(ws);
-  if (known && known.version === v) return known.rows;
+  if (known && known.version === v) return known;
   const rows = new Map<number, Cell[]>();
+  let last = 0;
   for (const c of ws.cells()) {
     let list = rows.get(c.row);
     if (!list) rows.set(c.row, (list = []));
     list.push(c);
+    last = c.row;
   }
-  rowIndexes.set(ws, { version: v, rows });
-  return rows;
+  const index = { version: v, rows, last };
+  rowIndexes.set(ws, index);
+  return index;
+}
+
+/**
+ * A new cell goes into the row index, if there is one and it was up to date, so filling a sheet
+ * row by row does not rebuild the index each time. A cell that would come before an existing row
+ * leaves the index to be rebuilt, as the rows are kept in order.
+ */
+function indexAdd(ws: Worksheet, c: Cell) {
+  const known = rowIndexes.get(ws);
+  if (!known || known.version !== ws["version"] - 1) return;
+  let list = known.rows.get(c.row);
+  if (!list) {
+    if (c.row < known.last) return;
+    known.rows.set(c.row, (list = []));
+    known.last = c.row;
+  }
+  let i = list.length;
+  while (i > 0 && list[i - 1].col > c.col) i--;
+  list.splice(i, 0, c);
+  known.version++;
+}
+
+/** The sheet's cells by row (in row order), each row's cells by column; rebuilt only when needed. */
+export function cellsByRow(ws: Worksheet): Map<number, Cell[]> {
+  return rowIndex(ws).rows;
 }
 
 /** Number of cells a sheet holds. */

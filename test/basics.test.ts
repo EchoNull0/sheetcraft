@@ -109,3 +109,24 @@ test("input validation", () => {
   ws.set("A1", NaN);
   return assert.rejects(write(wb));
 });
+
+test("row index stays right as cells come and go in any order", async () => {
+  const { cellsByRow } = await import("../src/workbook.js");
+  const ws = new Workbook().addSheet("S");
+  let seed = 7;
+  const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2147483648), seed % n) + 1;
+  const brute = () => {
+    const m = new Map<number, string[]>();
+    for (const c of ws.cells()) m.set(c.row, [...(m.get(c.row) ?? []), c.address]);
+    return [...m];
+  };
+  for (let i = 0; i < 3000; i++) {
+    const r = i < 1000 ? Math.ceil(i / 3) + 1 : rnd(400);
+    if (i % 7 === 6) ws.deleteCell(ws.cells()[rnd(ws.cells().length) - 1]?.address ?? "A1");
+    else ws.cell(r, rnd(12));
+    if (i % 5 === 0 || i > 2900) {
+      assert.deepEqual([...cellsByRow(ws)].map(([n, cs]) => [n, cs.map((c) => c.address)]), brute(), `after step ${i}`);
+      assert.equal(ws.lastRow, Math.max(0, ...ws.cells().map((c) => c.row)));
+    }
+  }
+});
