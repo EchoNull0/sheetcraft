@@ -7,6 +7,7 @@ import type { AutoFilter } from "./filter.js";
 import { buildTable, type Table, type TableOptions } from "./table.js";
 import { buildPicture, type AddPictureOptions, type Picture } from "./picture.js";
 import { owners, shiftRows } from "./rows.js";
+import { getPrintArea, getPrintTitles, setPrintArea, setPrintTitles, type PrintTitles } from "./print.js";
 import type { HeaderFooter, OutlineSummary, PageMargins, PageSetup, PrintOptions, SheetView } from "./page.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
@@ -267,6 +268,24 @@ export class Worksheet {
   rowBreaks: number[] = [];
   /** Manual page breaks after each of these columns (1-based). */
   colBreaks: number[] = [];
+
+  /**
+   * Cells printed, as ranges ("A1:F40"); undefined prints everything used. Kept in the workbook's
+   * sheet-local defined name _xlnm.Print_Area, so the sheet must be in a workbook to set it.
+   */
+  get printArea(): string[] | undefined {
+    return getPrintArea(owners.get(this), this);
+  }
+  set printArea(areas: string | string[] | undefined) {
+    setPrintArea(owners.get(this), this, areas);
+  }
+  /** Rows ("1:2") and columns ("A:B") repeated on every page, kept in the name _xlnm.Print_Titles. */
+  get printTitles(): PrintTitles | undefined {
+    return getPrintTitles(owners.get(this), this);
+  }
+  set printTitles(titles: PrintTitles | undefined) {
+    setPrintTitles(owners.get(this), this, titles);
+  }
 
   constructor(public name: string) {
     validateSheetName(name);
