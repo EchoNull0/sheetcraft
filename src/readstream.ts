@@ -81,6 +81,13 @@ export class WorkbookReader {
     return this.workbook.sheets.map((s) => s.name);
   }
 
+  /** @internal Whether a sheet (by 0-based index) is a worksheet, not a chartsheet. */
+  hasRows(index: number): boolean {
+    const ws = this.workbook.sheets[index];
+    const part = this.parts.find((p) => p.ws === ws);
+    return !!part && worksheetPath(part, (p) => this.entries.has(p)) !== undefined;
+  }
+
   /**
    * The rows of a sheet (by name or 0-based index), in file order. A chartsheet has none. Rows can
    * be read again, and several sheets at once; each pass parses the sheet anew.

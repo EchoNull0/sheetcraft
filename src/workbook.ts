@@ -426,6 +426,13 @@ export function takeCells(ws: Worksheet, lastRow: number): Cell[] {
   return out.sort((a, b) => a.row - b.row || a.col - b.col);
 }
 
+/** Put cells made elsewhere (by the streaming reader) into an empty sheet. */
+export function putCells(ws: Worksheet, cells: Cell[]): void {
+  const map = ws["map"];
+  for (const c of cells) map.set(key(c.row, c.col), c);
+  ws["version"]++;
+}
+
 interface RowIndex {
   version: number;
   rows: Map<number, Cell[]>;

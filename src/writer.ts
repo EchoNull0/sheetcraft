@@ -798,9 +798,11 @@ export async function writeWorkbook(wb: Workbook): Promise<Uint8Array> {
       rootKept: rootKept?.used.length ?? 0,
     }),
   );
-  files.push(...sheetFiles);
+  // Styles and shared text before the sheets: a reader going through the ZIP in order (exceljs's
+  // streaming reader) then has them when it reaches the rows.
   files.push(["xl/styles.xml", styles.toXml()]);
   if (sst.list.length) files.push(["xl/sharedStrings.xml", sst.toXml()]);
+  files.push(...sheetFiles);
   const entries: ZipEntry[] = files.map(([name, xml]) => ({ name, data: enc.encode(xml) }));
   for (const [name, data] of media.parts) entries.push({ name, data });
   for (const [name, p] of copier.parts) entries.push({ name, data: p.data });

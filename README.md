@@ -206,7 +206,7 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - Inserting and removing rows (`spliceRows`, `insertRow`, `insertRows`, `duplicateRow`) works as Excel's Insert and Delete: formulas on every sheet, merges, validation, conditional formatting, the filter, tables and pictures follow the rows, where exceljs moves only values, styles and defined names. Rows given values are replaced whole, and inserted rows are blank (in exceljs an inserted row keeps the height its place had). Edits Excel refuses (splitting an array formula, deleting a table's header row alone) throw and change nothing. A table change not yet committed must be committed first, and `conditionalFormattings` arrays the edit moved are made again from the sheet, so get them again after.
 - Document properties (`creator`, `title`, `created`, `company`, …) are written as set. exceljs fills an unset `creator` and `lastModifiedBy` with "Unknown" when writing; sheetcraft leaves them out. `revision` is a number, as in exceljs; other properties, such as `identifier` and `version`, are in `workbook.sheetcraft.properties`.
 - A style given in `columns` goes to the column's cells, as in exceljs, but the column itself gets no style or width in the file (exceljs writes both: Excel uses it for cells typed in later).
-- Not there yet: page setup, inserting and removing columns, and the streaming reader `stream.xlsx.WorkbookReader`. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+- Not there yet: page setup, and inserting and removing columns. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
 
 Streaming writes go through `stream.xlsx.WorkbookWriter`, as in exceljs:
 
@@ -225,6 +225,24 @@ Options: `filename` or `stream` (a Node writable stream, ended by `commit()`), `
 - Rows cannot be inserted or deleted and tables cannot be added (exceljs's writer has neither); images can be placed with `worksheet.addImage` (exceljs's writer has only background images).
 - With neither `filename` nor `stream`, the file's bytes come from `workbook.readable`, a web `ReadableStream` (exceljs keeps them in a stream of its own). Read it while writing.
 - Conditional formatting works without `useStyles` (exceljs fails, having no place for the rule's style); `useSharedStrings` is for the whole workbook, not per sheet.
+
+Streaming reads go through `stream.xlsx.WorkbookReader`:
+
+```ts
+const reader = new ExcelJS.stream.xlsx.WorkbookReader("big.xlsx", {});
+for await (const ws of reader) {
+  for await (const row of ws) console.log(ws.name, row.number, row.values);
+}
+```
+
+Events work too: `reader.on("worksheet", (ws) => ws.on("row", …))`, then `await reader.read()` ("end" and "finished" at the end, "error" if the file cannot be read). The input can be a file name (read by offset, never loaded whole), a Node stream, bytes or a `Blob`. Options: `worksheets` (`"emit"` or `"ignore"`) and `styles`: with `"ignore"`, the default as in exceljs, cells are unstyled and dates are their serial numbers; `"cache"` gives styles and `Date`s. Each sheet's rows are parsed as you go, so memory stays small (500,000 rows: heap under 20 MB, about 1.8 times exceljs's time). Run against the same files, exceljs 4.4 and sheetcraft give the same rows, values and styles ([test/exceljs-read-parity.mjs](test/exceljs-read-parity.mjs)). Differences:
+
+- The order of the parts inside the file does not matter. exceljs's reader needs the workbook and shared text before the sheets: on its own in-memory files it fails, and on files written by its streaming writer it names the sheets Sheet1, Sheet2, … and gives `{ sharedString: n }` for text. Files sheetcraft writes in memory have these parts first, so exceljs reads them.
+- Sheets come in tab order; chartsheets are left out. A visible sheet's `state` is `"visible"` (exceljs gives what the file says, often nothing).
+- Rows have `hidden` and cells their notes; rich text runs have their whole font (exceljs's reader drops the font name and color).
+- Each row is a `Row` of its own: its `worksheet` holds only that row, not the sheet reader, so rows kept stay readable and the rest are freed.
+- A formula's result is a number even when formatted as a date, as in exceljs.
+- Only `sharedStrings: "cache"`, `hyperlinks: "ignore"` and `entries: "ignore"` are supported (other values throw): cells do not get their links, and there are no "shared-strings", "hyperlinks" or "entry" events. Columns, merges and other settings stored after the rows are not given; read the file with `WorkbookReader` from `sheetcraft` for those.
 
 ### Large files
 

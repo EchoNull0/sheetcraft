@@ -6,7 +6,11 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import ExcelJS, { ValueType, Workbook } from "../src/exceljs.js";
+import { spawnSync } from "node:child_process";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import ExcelJS, { Row, ValueType, Workbook } from "../src/exceljs.js";
+import * as core from "../src/index.js";
 import { read, type AutoFilter } from "../src/index.js";
 import { readZip, writeZip } from "../src/zip.js";
 
@@ -956,4 +960,113 @@ test("a style given in columns goes to the cells made in the column later", () =
   assert.equal(row.getCell(2).numFmt, "0.00");
   assert.equal(row.getCell(2).font?.italic, true);
   assert.equal(row.getCell(1).numFmt, undefined);
+});
+
+// ---------------------------------------------------------------- streaming reader
+
+async function streamFile(): Promise<Uint8Array> {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("Data");
+  ws.addRow(["head", "when"]);
+  for (let i = 2; i <= 300; i++) ws.addRow([i, new Date(Date.UTC(2024, 0, i))]);
+  ws.getRow(5).hidden = true;
+  ws.getRow(6).height = 30;
+  ws.getCell("E7").value = { formula: "B7+1", result: new Date(Date.UTC(2024, 0, 8)) };
+  ws.getCell("C9").note = "a note";
+  ws.getCell("B10").numFmt = "yyyy-mm-dd";
+  wb.addWorksheet("Second", { state: "hidden" }).addRow(["x"]);
+  return wb.xlsx.writeBuffer();
+}
+
+test("streaming reader: rows, row settings and dates with and without styles", async () => {
+  const bytes = await streamFile();
+  const seen: unknown[][] = [];
+  const kept: InstanceType<typeof Row>[] = [];
+  const reader = new ExcelJS.stream.xlsx.WorkbookReader(bytes, {});
+  for await (const ws of reader) {
+    for await (const row of ws) {
+      seen.push([ws.name, row.number]);
+      kept.push(row);
+    }
+    if (ws.name === "Data") assert.deepEqual(ws.dimensions, { top: 1, left: 1, bottom: 300, right: 5 });
+    if (ws.name === "Second") assert.equal(ws.state, "hidden");
+  }
+  assert.equal(seen.length, 301);
+  // rows kept stay readable after the reader has moved on
+  assert.deepEqual(kept[0].values, [, "head", "when"]);
+  assert.equal(kept[4].hidden, true);
+  assert.equal(kept[5].height, 30);
+  // styles ignored (the default): dates are serial numbers, as in exceljs
+  assert.equal(kept[2].getCell(2).value, 45294);
+  assert.equal(kept[9].getCell(2).value, 45301);
+  assert.equal(kept[9].getCell(2).numFmt, undefined);
+  assert.deepEqual(kept[6].getCell(5).value, { formula: "B7+1", result: 45299 });
+  assert.equal(kept[8].getCell(3).note, "a note");
+  // styles cached: dates are Dates, but a formula's result stays a number, as in exceljs
+  const styled = new ExcelJS.stream.xlsx.WorkbookReader(bytes, { styles: "cache" });
+  for await (const ws of styled) {
+    for await (const row of ws) {
+      if (row.number === 3) assert.deepEqual(row.getCell(2).value, new Date(Date.UTC(2024, 0, 3)));
+      if (row.number === 10) assert.equal(row.getCell(2).numFmt, "yyyy-mm-dd");
+      if (row.number === 7) assert.deepEqual(row.getCell(5).value, { formula: "B7+1", result: 45299 });
+    }
+    break;
+  }
+});
+
+test("streaming reader: events, inputs, and options it does not support", async () => {
+  const bytes = await streamFile();
+  const dir = mkdtempSync(join(tmpdir(), "sheetcraft-sr-"));
+  const file = join(dir, "in.xlsx");
+  writeFileSync(file, bytes);
+  const order: string[] = [];
+  const reader = new ExcelJS.stream.xlsx.WorkbookReader(file);
+  reader.on("worksheet", (ws) => {
+    order.push(`sheet ${ws.name}`);
+    let rows = 0;
+    ws.on("row", () => rows++);
+    ws.on("finished", () => order.push(`${rows} rows`));
+  });
+  reader.on("end", () => order.push("end"));
+  reader.on("finished", () => order.push("finished"));
+  await reader.read();
+  assert.deepEqual(order, ["sheet Data", "300 rows", "sheet Second", "1 rows", "end", "finished"]);
+
+  const count = async (input: unknown, options = {}) => {
+    let n = 0;
+    for await (const ws of new ExcelJS.stream.xlsx.WorkbookReader(input as Uint8Array, options)) for await (const _ of ws) n++;
+    return n;
+  };
+  const stream = new PassThrough();
+  stream.end(Buffer.from(bytes));
+  assert.equal(await count(stream), 301);
+  assert.equal(await count(new Blob([bytes as BlobPart])), 301);
+  assert.equal(await count(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)), 301);
+  assert.equal(await count(bytes, { worksheets: "ignore" }), 0);
+  assert.throws(() => new ExcelJS.stream.xlsx.WorkbookReader(bytes, { sharedStrings: "emit" } as never), /sharedStrings: "emit" is not supported/);
+  assert.throws(() => new ExcelJS.stream.xlsx.WorkbookReader(bytes, { hyperlinks: "cache" } as never), /hyperlinks/);
+
+  // a bad file: an "error" event when listened for, else read() rejects
+  const bad = new Uint8Array([1, 2, 3]);
+  let error: unknown;
+  await new ExcelJS.stream.xlsx.WorkbookReader(bad).on("error", (e) => (error = e)).read();
+  assert.ok(error instanceof Error);
+  await assert.rejects(new ExcelJS.stream.xlsx.WorkbookReader(bad).read());
+});
+
+test("streaming reader: a 1904 workbook's dates, and chartsheets left out", { skip: process.env.SHEETCRAFT_PYTHON ? false : "SHEETCRAFT_PYTHON not set" }, async () => {
+  const wb = new Workbook();
+  wb.sheetcraft.date1904 = true;
+  wb.addWorksheet("S").getCell("A1").value = new Date(Date.UTC(2024, 0, 1));
+  const values: unknown[] = [];
+  for await (const ws of new ExcelJS.stream.xlsx.WorkbookReader(await wb.xlsx.writeBuffer())) for await (const row of ws) values.push(row.getCell(1).value);
+  assert.deepEqual(values, [core.dateToSerial(new Date(Date.UTC(2024, 0, 1)), true)]);
+
+  const dir = mkdtempSync(join(tmpdir(), "sheetcraft-sr-"));
+  const rich = join(dir, "rich.xlsx");
+  const r = spawnSync(process.env.SHEETCRAFT_PYTHON!, ["-I", join(dirname(fileURLToPath(import.meta.url)), "../../test/oracle.py"), "rich", rich], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const names: string[] = [];
+  for await (const ws of new ExcelJS.stream.xlsx.WorkbookReader(rich)) names.push(ws.name);
+  assert.deepEqual(names, ["Data", "Other", "Hidden"]);
 });

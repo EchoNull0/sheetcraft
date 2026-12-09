@@ -5,7 +5,7 @@
 // so the two APIs can be mixed.
 
 import * as core from "./index.js";
-import { cellsByRow, validateSheetName } from "./workbook.js";
+import { cellsByRow, putCells, validateSheetName } from "./workbook.js";
 import { colToName, decodeAddress, decodeRange, encodeAddress, encodeRange, MAX_COLS, MAX_ROWS, nameToCol, rangesOverlap } from "./address.js";
 import { translateFormula } from "./formula.js";
 import { totalsFormula } from "./table.js";
@@ -3097,8 +3097,287 @@ export class StreamWorksheetWriter extends Worksheet {
   }
 }
 
+// ---------------------------------------------------------------- streaming reads
+
+type Listener = (...args: any[]) => void;
+
+/** The few EventEmitter methods exceljs's readers are used through, without needing node:events. */
+class Emitter {
+  readonly #listeners = new Map<string, Listener[]>();
+  on(event: string, fn: Listener): this {
+    const list = this.#listeners.get(event) ?? [];
+    list.push(fn);
+    this.#listeners.set(event, list);
+    return this;
+  }
+  addListener(event: string, fn: Listener): this {
+    return this.on(event, fn);
+  }
+  once(event: string, fn: Listener): this {
+    const once = (...args: unknown[]) => {
+      this.off(event, once);
+      fn(...args);
+    };
+    return this.on(event, once);
+  }
+  off(event: string, fn: Listener): this {
+    const list = this.#listeners.get(event);
+    if (list) {
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    }
+    return this;
+  }
+  removeListener(event: string, fn: Listener): this {
+    return this.off(event, fn);
+  }
+  removeAllListeners(event?: string): this {
+    if (event === undefined) this.#listeners.clear();
+    else this.#listeners.delete(event);
+    return this;
+  }
+  listenerCount(event: string): number {
+    return this.#listeners.get(event)?.length ?? 0;
+  }
+  /** Call the listeners; an "error" nobody listens for is thrown, as with EventEmitter. */
+  emit(event: string, ...args: unknown[]): boolean {
+    const list = this.#listeners.get(event);
+    if (!list?.length) {
+      if (event === "error") throw args[0];
+      return false;
+    }
+    for (const fn of list.slice()) fn(...args);
+    return true;
+  }
+}
+
+/** What a streaming reader reads: a file name, a Node stream (any async iterable of chunks), bytes or a Blob. */
+export type StreamReaderInput = string | ChunkSource | Uint8Array | ArrayBuffer | Blob;
+
+export interface StreamWorkbookReaderOptions {
+  /** "emit" (the default) gives the sheets; "ignore" reads none. */
+  worksheets?: "emit" | "ignore";
+  /** Only "cache" (the default): shared text is read before the rows. */
+  sharedStrings?: "cache";
+  /** Only "ignore" (the default): cells do not get their links. */
+  hyperlinks?: "ignore";
+  /**
+   * "ignore" (the default, as in exceljs) leaves cells unstyled and dates as their serial numbers;
+   * "cache" gives cells their styles and dates as Dates.
+   */
+  styles?: "cache" | "ignore";
+  /** Only "ignore" (the default). */
+  entries?: "ignore";
+}
+
+const READER_OPTIONS: Record<string, string[]> = {
+  worksheets: ["emit", "ignore"],
+  sharedStrings: ["cache"],
+  hyperlinks: ["ignore"],
+  styles: ["cache", "ignore"],
+  entries: ["ignore"],
+};
+
+function readerOptions(options: StreamWorkbookReaderOptions): Required<StreamWorkbookReaderOptions> {
+  const out = { worksheets: "emit", sharedStrings: "cache", hyperlinks: "ignore", styles: "ignore", entries: "ignore", ...options } as Required<StreamWorkbookReaderOptions>;
+  for (const [k, allowed] of Object.entries(READER_OPTIONS)) {
+    const v = (out as Record<string, unknown>)[k];
+    if (!allowed.includes(v as string)) throw new Error(`stream.xlsx.WorkbookReader: ${k}: "${String(v)}" is not supported (${allowed.map((a) => `"${a}"`).join(" or ")})`);
+  }
+  return out;
+}
+
+async function readerSource(input: StreamReaderInput | undefined): Promise<core.ReadSource> {
+  if (input === undefined || input === null) throw new TypeError("stream.xlsx.WorkbookReader: nothing to read");
+  if (typeof input === "string") {
+    // read by offset from the file, so a big file is not loaded whole
+    const fs = await import("node:fs");
+    return (await fs.openAsBlob(input)) as Blob;
+  }
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer) return input;
+  if (typeof Blob !== "undefined" && input instanceof Blob) return input;
+  if (typeof (input as ChunkSource)[Symbol.asyncIterator] !== "function") throw new TypeError("stream.xlsx.WorkbookReader: cannot read from this input");
+  // A stream cannot be read by offset: the ZIP's directory is at its end. Gather it.
+  const parts: Uint8Array[] = [];
+  for await (const ch of input as ChunkSource) parts.push(typeof ch === "string" ? new TextEncoder().encode(ch) : ch);
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    all.set(p, at);
+    at += p.length;
+  }
+  return all;
+}
+
+/** One event from parse(). */
+export interface StreamReaderEvent<T> {
+  eventType: string;
+  value: T;
+}
+
+/**
+ * exceljs's `stream.xlsx.WorkbookReader`: the rows of each sheet come out one at a time, so a sheet
+ * of any size needs little memory.
+ *
+ * ```ts
+ * const reader = new ExcelJS.stream.xlsx.WorkbookReader("big.xlsx", {});
+ * for await (const ws of reader) {
+ *   for await (const row of ws) console.log(row.number, row.values);
+ * }
+ * ```
+ *
+ * or with events: `reader.on("worksheet", (ws) => ws.on("row", …))` and `await reader.read()`.
+ * A file name is read by offset; a stream is gathered into memory first (a .xlsx file's directory
+ * is at its end), but its rows are still parsed one at a time. Sheets come in tab order.
+ */
+export class StreamWorkbookReader extends Emitter {
+  input?: StreamReaderInput;
+  options: Required<StreamWorkbookReaderOptions>;
+  /** The sheetcraft reader, once reading has started. */
+  sheetcraft?: core.WorkbookReader;
+  /** @internal Holds the per-row sheets. */
+  readonly scratch = new Workbook();
+
+  constructor(input?: StreamReaderInput, options: StreamWorkbookReaderOptions = {}) {
+    super();
+    this.input = input;
+    this.options = readerOptions(options);
+  }
+
+  /** Read everything, giving "worksheet" events (each sheet then gives "row" events), then "end" and "finished". */
+  async read(input?: StreamReaderInput, options?: StreamWorkbookReaderOptions): Promise<void> {
+    try {
+      for await (const { eventType, value } of this.parse(input, options)) {
+        if (eventType === "worksheet") {
+          this.emit(eventType, value);
+          await value.read();
+        }
+      }
+      this.emit("end");
+      this.emit("finished");
+    } catch (error) {
+      this.emit("error", error);
+    }
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<StreamWorksheetReader> {
+    for await (const { eventType, value } of this.parse()) if (eventType === "worksheet") yield value;
+  }
+
+  /** The sheets as { eventType: "worksheet", value } events. */
+  async *parse(input?: StreamReaderInput, options?: StreamWorkbookReaderOptions): AsyncGenerator<StreamReaderEvent<StreamWorksheetReader>> {
+    if (options) this.options = readerOptions(options);
+    const book = (this.sheetcraft = await core.WorkbookReader.open(await readerSource(input ?? this.input)));
+    if (this.options.worksheets !== "emit") return;
+    const sheets = book.workbook.sheets;
+    for (let i = 0; i < sheets.length; i++) {
+      if (!book.hasRows(i)) continue; // a chartsheet
+      yield { eventType: "worksheet", value: new StreamWorksheetReader(this, book, i) };
+    }
+  }
+
+  /** Workbook settings read from the file (date1904), once reading has started. */
+  get properties(): { date1904: boolean } | undefined {
+    return this.sheetcraft && { date1904: this.sheetcraft.workbook.date1904 };
+  }
+}
+
+/** The rows and columns a streaming sheet's rows covered, as exceljs keeps them. */
+export interface StreamDimensions {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+}
+
+/**
+ * A sheet of a StreamWorkbookReader (exceljs's WorksheetReader). Iterate it, or listen for "row"
+ * events and call read(). Each row is a Row of its own (its `worksheet` holds just that row), so
+ * rows kept stay readable and rows let go are freed.
+ */
+export class StreamWorksheetReader extends Emitter {
+  /** 1-based tab position. */
+  readonly id: number;
+  readonly name: string;
+  readonly state: "visible" | "hidden" | "veryHidden";
+  #dims?: StreamDimensions;
+
+  /** @internal */
+  constructor(
+    readonly workbook: StreamWorkbookReader,
+    private readonly book: core.WorkbookReader,
+    private readonly index: number,
+  ) {
+    super();
+    const s = book.workbook.sheets[index];
+    this.id = index + 1;
+    this.name = s.name;
+    this.state = s.state ?? "visible";
+  }
+
+  /** The rows and columns seen so far; undefined before the first cell. */
+  get dimensions(): StreamDimensions | undefined {
+    return this.#dims && { ...this.#dims };
+  }
+
+  /** Not possible on a streaming sheet. */
+  destroy(): never {
+    throw new Error("Invalid Operation: destroy");
+  }
+
+  /** Read the rows, giving a "row" event for each, then "finished". */
+  async read(): Promise<void> {
+    try {
+      for await (const events of this.parse()) for (const { eventType, value } of events) this.emit(eventType, value);
+      this.emit("finished");
+    } catch (error) {
+      this.emit("error", error);
+    }
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<Row> {
+    for await (const events of this.parse()) for (const e of events) if (e.eventType === "row") yield e.value;
+  }
+
+  /** The rows, as lists of { eventType: "row", value } events. Each pass reads the sheet anew. */
+  async *parse(): AsyncGenerator<StreamReaderEvent<Row>[]> {
+    const styled = this.workbook.options.styles === "cache";
+    const date1904 = this.book.workbook.date1904;
+    for await (const data of this.book.rows(this.index)) {
+      const sheet = new core.Worksheet(this.name);
+      for (const c of data.cells) {
+        // As exceljs's streaming reader: a formula's result is a number even when shown as a date.
+        if ((!styled || c.formula !== undefined) && c.value instanceof Date) {
+          c.value = core.dateToSerial(c.value, date1904);
+        }
+        if (!styled) {
+          c.numFmt = undefined;
+          c.style = undefined;
+          c.styleName = undefined;
+        }
+        this.#grow(data.number, c.col);
+      }
+      putCells(sheet, data.cells);
+      if (data.info) sheet.rows.set(data.number, { ...data.info });
+      const ws = new Worksheet(this.workbook.scratch, this.id, sheet);
+      yield [{ eventType: "row", value: ws.getRow(data.number) }];
+    }
+  }
+
+  #grow(row: number, col: number) {
+    const d = this.#dims;
+    if (!d) this.#dims = { top: row, left: col, bottom: row, right: col };
+    else {
+      d.top = Math.min(d.top, row);
+      d.bottom = Math.max(d.bottom, row);
+      d.left = Math.min(d.left, col);
+      d.right = Math.max(d.right, col);
+    }
+  }
+}
+
 /** exceljs's streaming classes. */
-export const stream = { xlsx: { WorkbookWriter: StreamWorkbookWriter } };
+export const stream = { xlsx: { WorkbookWriter: StreamWorkbookWriter, WorkbookReader: StreamWorkbookReader } };
 
 const ExcelJS = { Workbook, ValueType, FormulaType, Anchor, stream };
 export default ExcelJS;
