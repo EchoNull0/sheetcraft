@@ -314,3 +314,27 @@ console.log("LibreOffice computed the array formulas");
   }
 }
 console.log("LibreOffice computed the formulas after inserting and deleting rows");
+
+// Inserting and deleting columns: the formulas and the name that follow the cells compute as expected.
+{
+  const cwb = new Workbook();
+  const cs = cwb.addSheet("Cols");
+  for (let c = 1; c <= 5; c++) cs.set(`${"ABCDE"[c - 1]}1`, c);
+  cs.cell("H3").formula = "SUM(A1:E1)";
+  cs.cell("H4").formula = "E1*2";
+  cs.cell("H5").formula = "Five*3";
+  cwb.names.push({ name: "Five", ref: "Cols!$E$1" });
+  cs.insertColumns(3, 2);
+  cs.set("C1", 100);
+  cs.deleteColumns(1);
+  const cf = join(dir, "cols.xlsx");
+  writeFileSync(cf, await write(cwb));
+  execFileSync("soffice", ["--headless", "--convert-to", "csv", "--outdir", dir, cf], { stdio: "inherit" });
+  const ccsv = readFileSync(join(dir, "cols.csv"), "utf8").trim().split(/\r?\n/);
+  const want = ["2,100,,3,4,5,,,", ",,,,,,,,", ",,,,,,,,114", ",,,,,,,,10", ",,,,,,,,15"];
+  if (JSON.stringify(ccsv) !== JSON.stringify(want)) {
+    console.error("cols CSV:", JSON.stringify(ccsv), "expected", JSON.stringify(want));
+    process.exit(1);
+  }
+}
+console.log("LibreOffice computed the formulas after inserting and deleting columns");

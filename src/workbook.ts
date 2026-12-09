@@ -374,6 +374,30 @@ export class Worksheet {
     shiftRows(this, { at, count: -count });
   }
 
+  /**
+   * Insert `count` empty columns before column `at` (a number or a letter such as "C"), as Excel's
+   * Insert ▸ Sheet Columns: cells to the right move over, and formulas (on every sheet), defined
+   * names, merges, links, validation, conditional formatting, the filter, tables and pictures follow
+   * them; ranges that span `at` grow. A table the new columns land inside gets table columns named
+   * "Column1", … with header cells. The new columns are blank, with no width or format. Throws,
+   * changing nothing, if cells would be pushed off the sheet or an array formula split.
+   */
+  insertColumns(at: number | string, count = 1): void {
+    if (!Number.isInteger(count) || count < 0) throw new RangeError(`column count must be a whole number ≥ 0: ${count}`);
+    shiftRows(this, { at: typeof at === "string" ? nameToCol(at) : at, count, cols: true });
+  }
+
+  /**
+   * Delete `count` columns starting at column `at` (a number or a letter), as Excel's Delete ▸ Sheet
+   * Columns: their cells go, cells to the right move left, and what points at cells follows;
+   * references to deleted cells become #REF!, ranges shrink, and merges, rules, pictures and table
+   * columns left with no columns go. Throws, changing nothing, if it would split an array formula.
+   */
+  deleteColumns(at: number | string, count = 1): void {
+    if (!Number.isInteger(count) || count < 0) throw new RangeError(`column count must be a whole number ≥ 0: ${count}`);
+    shiftRows(this, { at: typeof at === "string" ? nameToCol(at) : at, count: -count, cols: true });
+  }
+
   /** Remove the table with this name (case-insensitive); its cells stay. Returns whether one was removed. */
   removeTable(name: string): boolean {
     const i = this.tables.findIndex((t) => t.name.toLowerCase() === name.toLowerCase());

@@ -203,32 +203,37 @@ function nameToColOrZero(name: string): number {
 }
 
 /**
- * Rows inserted or deleted on a sheet: `count` > 0 inserts that many empty rows before row `at`;
- * `count` < 0 deletes rows `at` to `at - count - 1`.
+ * Rows (or, with `cols`, columns) inserted or deleted on a sheet: `count` > 0 inserts that many empty
+ * lines before line `at`; `count` < 0 deletes lines `at` to `at - count - 1`.
  */
 export interface RowShift {
   at: number;
   count: number;
+  /** Columns, not rows: `at` is a column number. */
+  cols?: boolean;
 }
 
-/** Where row `r` goes; undefined when it is deleted or pushed off the sheet. */
+/** The last row or column of the sheet, by the shift's direction. */
+export const lineMax = (s: RowShift) => (s.cols ? MAX_COLS : MAX_ROWS);
+
+/** Where line `r` goes; undefined when it is deleted or pushed off the sheet. */
 export function shiftRow(r: number, s: RowShift): number | undefined {
   if (r < s.at) return r;
-  if (s.count > 0) return r + s.count <= MAX_ROWS ? r + s.count : undefined;
+  if (s.count > 0) return r + s.count <= lineMax(s) ? r + s.count : undefined;
   const end = s.at - s.count - 1;
   return r <= end ? undefined : r + s.count;
 }
 
 /**
- * Where rows `top` to `bottom` go, as Excel moves a range: rows inserted inside it make it taller,
- * deleted ones shorter. Undefined when all of it is deleted or pushed off the sheet.
+ * Where lines `top` to `bottom` go, as Excel moves a range: lines inserted inside it make it
+ * bigger, deleted ones smaller. Undefined when all of it is deleted or pushed off the sheet.
  */
 export function shiftSpan(top: number, bottom: number, s: RowShift): [number, number] | undefined {
   if (s.count > 0) {
     if (top >= s.at) top += s.count;
     if (bottom >= s.at) bottom += s.count;
-    if (top > MAX_ROWS) return undefined;
-    return [top, Math.min(bottom, MAX_ROWS)];
+    if (top > lineMax(s)) return undefined;
+    return [top, Math.min(bottom, lineMax(s))];
   }
   const end = s.at - s.count - 1;
   if (top >= s.at && bottom <= end) return undefined;
@@ -238,26 +243,28 @@ export function shiftSpan(top: number, bottom: number, s: RowShift): [number, nu
 }
 
 /**
- * A formula after rows were inserted or deleted on sheet `target`, as Excel rewrites it: references
- * to rows that moved follow them, absolute or not; ranges grow and shrink; a reference to a deleted
- * cell becomes #REF!. `own` is the sheet the formula is on (references without a sheet name are to
- * it); undefined for a workbook-level name.
+ * A formula after rows (or columns) were inserted or deleted on sheet `target`, as Excel rewrites
+ * it: references to lines that moved follow them, absolute or not; ranges grow and shrink; a
+ * reference to a deleted cell becomes #REF!. `own` is the sheet the formula is on (references
+ * without a sheet name are to it); undefined for a workbook-level name.
  */
 export function shiftFormulaRows(formula: string, own: string | undefined, target: string, s: RowShift): string {
   const t = target.toLowerCase();
+  const k = s.cols ? "col" : "row";
   return mapRefs(formula, (r) => {
     if (r.elsewhere || (r.sheet ?? own)?.toLowerCase() !== t) return undefined;
-    if (r.a.row === undefined || (r.b && r.b.row === undefined)) return undefined; // whole columns
+    const a = r.a[k], b = r.b?.[k];
+    if (a === undefined || (r.b && b === undefined)) return undefined; // whole rows, or whole columns
     if (!r.b) {
-      const row = shiftRow(r.a.row, s);
-      if (row === undefined) return "#REF!";
-      return row === r.a.row ? undefined : refText({ a: { ...r.a, row } });
+      const at = shiftRow(a, s);
+      if (at === undefined) return "#REF!";
+      return at === a ? undefined : refText({ a: { ...r.a, [k]: at } });
     }
-    const down = r.a.row <= r.b.row!;
-    const span = shiftSpan(down ? r.a.row : r.b.row!, down ? r.b.row! : r.a.row, s);
+    const fwd = a <= b!;
+    const span = shiftSpan(fwd ? a : b!, fwd ? b! : a, s);
     if (!span) return "#REF!";
-    const [top, bottom] = down ? span : [span[1], span[0]];
-    if (top === r.a.row && bottom === r.b.row) return undefined;
-    return refText({ a: { ...r.a, row: top }, b: { ...r.b, row: bottom } });
+    const [na, nb] = fwd ? span : [span[1], span[0]];
+    if (na === a && nb === b) return undefined;
+    return refText({ a: { ...r.a, [k]: na }, b: { ...r.b, [k]: nb } });
   });
 }

@@ -1,10 +1,11 @@
-// Inserting and deleting whole rows, as Excel does: cells below move, and everything that points at
-// cells follows them — formulas on every sheet, defined names, merges, links, validation,
-// conditional formatting, the filter, tables and pictures.
+// Inserting and deleting whole rows or columns, as Excel does: cells after them move, and everything
+// that points at cells follows them — formulas on every sheet, defined names, merges, links,
+// validation, conditional formatting, the filter, tables and pictures.
 
-import { decodeRange, encodeRange, MAX_ROWS } from "./address.js";
-import { shiftFormulaRows, shiftRow, shiftSpan, type RowShift } from "./formula.js";
+import { decodeRange, encodeRange, type Range } from "./address.js";
+import { lineMax, shiftFormulaRows, shiftRow, shiftSpan, type RowShift } from "./formula.js";
 import { shiftPictures } from "./picture.js";
+import type { Table, TableColumn } from "./table.js";
 import type { Cell, Workbook, Worksheet } from "./workbook.js";
 
 /** The workbook each sheet belongs to, so a sheet's row edits can reach formulas on other sheets. */
@@ -18,8 +19,9 @@ function shiftRange(ref: string, s: RowShift): string | undefined {
   } catch {
     return ref;
   }
-  const span = shiftSpan(r.top, r.bottom, s);
-  return span ? encodeRange({ ...r, top: span[0], bottom: span[1] }) : undefined;
+  const span = s.cols ? shiftSpan(r.left, r.right, s) : shiftSpan(r.top, r.bottom, s);
+  if (!span) return undefined;
+  return encodeRange(s.cols ? { ...r, left: span[0], right: span[1] } : { ...r, top: span[0], bottom: span[1] });
 }
 
 /** A space-separated list of ranges after the shift; undefined when none is left. */
@@ -28,7 +30,13 @@ function shiftSqref(ref: string, s: RowShift): string | undefined {
   return parts.length ? parts.join(" ") : undefined;
 }
 
-const fmt = (s: RowShift) => (s.count > 0 ? `insert ${s.count} row(s) at ${s.at}` : `delete rows ${s.at}-${s.at - s.count - 1}`);
+const fmt = (s: RowShift) => {
+  const w = s.cols ? "column" : "row";
+  return s.count > 0 ? `insert ${s.count} ${w}(s) at ${s.at}` : `delete ${w}s ${s.at}-${s.at - s.count - 1}`;
+};
+
+/** The first and last row or column of a range, by the shift's direction. */
+const lines = (r: Range, s: RowShift): [number, number] => (s.cols ? [r.left, r.right] : [r.top, r.bottom]);
 
 /** Throw, before anything changes, if Excel would refuse the edit. */
 function check(ws: Worksheet, s: RowShift) {
@@ -36,15 +44,15 @@ function check(ws: Worksheet, s: RowShift) {
   const end = s.at - s.count - 1;
   if (s.count > 0) {
     for (const c of ws.cells())
-      if (c.row + s.count > MAX_ROWS) throw new Error(`${where}: cell ${c.address} would be pushed off the sheet`);
+      if ((s.cols ? c.col : c.row) + s.count > lineMax(s)) throw new Error(`${where}: cell ${c.address} would be pushed off the sheet`);
   }
   for (const c of ws.cells()) {
     if (!c.arrayRange) continue;
-    const r = decodeRange(c.arrayRange);
-    const cuts = s.count > 0 ? r.top < s.at && s.at <= r.bottom : r.top <= end && r.bottom >= s.at && !(r.top >= s.at && r.bottom <= end);
+    const [top, bottom] = lines(decodeRange(c.arrayRange), s);
+    const cuts = s.count > 0 ? top < s.at && s.at <= bottom : top <= end && bottom >= s.at && !(top >= s.at && bottom <= end);
     if (cuts) throw new Error(`${where}: it would split the array formula in ${c.arrayRange}`);
   }
-  if (s.count > 0) return;
+  if (s.count > 0 || s.cols) return;
   for (const t of ws.tables) {
     const r = decodeRange(t.ref);
     if (r.bottom < s.at || r.top > end || (r.top >= s.at && r.bottom <= end)) continue;
@@ -59,14 +67,52 @@ function check(ws: Worksheet, s: RowShift) {
 }
 
 /**
+ * A table whose columns are cut by inserted or deleted sheet columns: new columns inside it get a
+ * name ("Column1", …) and a header cell, deleted ones leave the table. Done after the cells moved.
+ */
+function shiftTableColumns(ws: Worksheet, t: Table, before: Range, s: RowShift) {
+  const header = t.headerRow !== false;
+  if (s.count > 0) {
+    if (!(before.left < s.at && s.at <= before.right)) return;
+    const inside = s.at - before.left;
+    // names in use: the header cells' text (that is what is written), read where they are now that the cells have moved
+    const used = new Set(
+      t.columns.map((c, i) => {
+        const at = i < inside ? before.left + i : before.left + i + s.count;
+        const v = header ? ws.getCell(before.top, at)?.value : c.name;
+        return String(v ?? c.name).toLowerCase();
+      }),
+    );
+    const added: TableColumn[] = [];
+    for (let k = 1; added.length < s.count; k++) {
+      const name = `Column${k}`;
+      if (used.has(name.toLowerCase())) continue;
+      used.add(name.toLowerCase());
+      added.push({ name });
+    }
+    t.columns.splice(inside, 0, ...added);
+    if (header) added.forEach((c, i) => (ws.cell(before.top, s.at + i).value = c.name));
+    return;
+  }
+  const end = s.at - s.count - 1;
+  const keep = t.columns.filter((_, i) => {
+    const col = before.left + i;
+    return col < s.at || col > end;
+  });
+  t.columns.splice(0, t.columns.length, ...keep);
+}
+
+/**
  * Insert `count` empty rows before row `at` (count > 0) or delete rows `at`…`at - count - 1`
- * (count < 0) on `ws`, moving what follows. Inserted rows are blank: no values, formatting or height.
+ * (count < 0) on `ws`, moving what follows; with `cols`, the same for columns. Inserted lines are
+ * blank: no values, formatting, height or width.
  */
 export function shiftRows(ws: Worksheet, s: RowShift): void {
-  if (!Number.isInteger(s.at) || s.at < 1 || s.at > MAX_ROWS) throw new RangeError(`row out of range: ${s.at}`);
-  if (!Number.isInteger(s.count)) throw new RangeError(`row count must be a whole number: ${s.count}`);
+  const w = s.cols ? "column" : "row";
+  if (!Number.isInteger(s.at) || s.at < 1 || s.at > lineMax(s)) throw new RangeError(`${w} out of range: ${s.at}`);
+  if (!Number.isInteger(s.count)) throw new RangeError(`${w} count must be a whole number: ${s.count}`);
   if (s.count === 0) return;
-  if (s.count < 0) s = { at: s.at, count: Math.max(s.count, s.at - MAX_ROWS - 1) };
+  if (s.count < 0) s = { ...s, count: Math.max(s.count, s.at - lineMax(s) - 1) };
   check(ws, s);
   const owner = owners.get(ws);
   const wb = owner?.sheets.includes(ws) ? owner : undefined;
@@ -77,10 +123,10 @@ export function shiftRows(ws: Worksheet, s: RowShift): void {
   const cells = [...map.values()];
   map.clear();
   for (const c of cells) {
-    const row = shiftRow(c.row, s);
-    if (row === undefined) continue;
-    (c as { row: number }).row = row;
-    map.set(row * 16385 + c.col, c);
+    const to = shiftRow(s.cols ? c.col : c.row, s);
+    if (to === undefined) continue;
+    (c as { row: number; col: number })[s.cols ? "col" : "row"] = to;
+    map.set(c.row * 16385 + c.col, c);
     if (c.arrayRange) c.arrayRange = shiftRange(c.arrayRange, s);
     if (c.hyperlinkRange) {
       c.hyperlinkRange = shiftRange(c.hyperlinkRange, s);
@@ -89,12 +135,13 @@ export function shiftRows(ws: Worksheet, s: RowShift): void {
   }
   (ws as unknown as { version: number }).version++;
 
-  // row heights and visibility
-  const infos = [...ws.rows];
-  ws.rows.clear();
+  // row heights and visibility, or column widths
+  const lineInfos = s.cols ? ws.columns : ws.rows;
+  const infos = [...lineInfos] as [number, never][];
+  lineInfos.clear();
   for (const [r, info] of infos) {
-    const row = shiftRow(r, s);
-    if (row !== undefined) ws.rows.set(row, info);
+    const to = shiftRow(r, s);
+    if (to !== undefined) (lineInfos as Map<number, unknown>).set(to, info);
   }
 
   // merges: grow, shrink, or go when a single cell or nothing is left
@@ -112,14 +159,34 @@ export function shiftRows(ws: Worksheet, s: RowShift): void {
     else ws.conditionalFormats[i].ref = ref;
   }
   if (ws.autoFilter) {
-    const ref = shiftRange(ws.autoFilter.ref, s);
+    const af = ws.autoFilter;
+    const old = decodeRange(af.ref);
+    const ref = shiftRange(af.ref, s);
     if (ref === undefined) ws.autoFilter = undefined;
-    else ws.autoFilter.ref = ref;
+    else {
+      af.ref = ref;
+      if (s.cols && af.columns) {
+        // filter columns count from the range's first column: follow the columns, drop deleted ones
+        const left = decodeRange(ref).left;
+        af.columns = af.columns.flatMap((c) => {
+          const to = shiftRow(old.left + c.colId, s);
+          if (to === undefined) return [];
+          c.colId = to - left;
+          return [c];
+        });
+        if (!af.columns.length) delete af.columns;
+      }
+    }
   }
   for (let i = ws.tables.length - 1; i >= 0; i--) {
-    const ref = shiftRange(ws.tables[i].ref, s);
+    const t = ws.tables[i];
+    const before = decodeRange(t.ref);
+    const ref = shiftRange(t.ref, s);
     if (ref === undefined) ws.tables.splice(i, 1);
-    else ws.tables[i].ref = ref;
+    else {
+      t.ref = ref;
+      if (s.cols) shiftTableColumns(ws, t, before, s);
+    }
   }
   shiftPictures(ws, s);
 

@@ -81,6 +81,16 @@ ws.deleteRows(3, 4);   // rows 3-6
 
 These work as Insert ▸ Sheet Rows and Delete ▸ Sheet Rows in Excel: the cells below move, and so does everything that points at cells. Formulas on every sheet of the workbook, defined names, merges, range links, validation, conditional formatting, the filter, tables, pictures and the charts and shapes kept from a file all follow. Ranges that cross the insertion point grow and ranges that lose rows shrink. A reference to a deleted cell becomes `#REF!`, and merges, rules and stretching pictures with no rows left are removed. Inserted rows are blank, without values, formatting or height. Edits that Excel refuses throw and change nothing: pushing cells off the bottom of the sheet, splitting an array formula, or deleting a table's header or totals row without deleting the whole table. Hyperlinks to places in the workbook (`"#Sheet!A5"`) stay as written, as they do in Excel.
 
+### Inserting and deleting columns
+
+```ts
+ws.insertColumns("C", 2); // two blank columns before column C (a number works too)
+ws.deleteColumns(5);      // column E
+ws.deleteColumns("B", 3); // columns B-D
+```
+
+The same as above for columns: Insert ▸ Sheet Columns and Delete ▸ Sheet Columns. Cells to the right move, with formulas on every sheet, names, merges, links, validation, rules, the filter (its per-column settings follow their columns), pictures, column widths and formats. A table that new columns land inside gets table columns named `Column1`, `Column2`, … (skipping names in use) with header cells to match; deleting columns of a table removes those table columns, and the table goes when none are left. Inserting at a table's first column moves the table. Structured references (`Orders[Qty]`) are not rewritten when a table column is deleted. Throws, changing nothing, when cells would be pushed off the right edge or an array formula split.
+
 ### Data validation
 
 ```ts
@@ -208,7 +218,7 @@ The same program run with exceljs 4.4 and with `sheetcraft/exceljs` sees the sam
 - Inserting and removing rows (`spliceRows`, `insertRow`, `insertRows`, `duplicateRow`) works as Excel's Insert and Delete: formulas on every sheet, merges, validation, conditional formatting, the filter, tables and pictures follow the rows, where exceljs moves only values, styles and defined names. Rows given values are replaced whole, and inserted rows are blank (in exceljs an inserted row keeps the height its place had). Edits Excel refuses (splitting an array formula, deleting a table's header row alone) throw and change nothing. A table change not yet committed must be committed first, and `conditionalFormattings` arrays the edit moved are made again from the sheet, so get them again after.
 - Document properties (`creator`, `title`, `created`, `company`, …) are written as set. exceljs fills an unset `creator` and `lastModifiedBy` with "Unknown" when writing; sheetcraft leaves them out. `revision` is a number, as in exceljs; other properties, such as `identifier` and `version`, are in `workbook.sheetcraft.properties`.
 - A style set on a row or column is written as the row's or column's own format, as in exceljs, and read back as one; a loaded cell with no format of its own takes its row's and column's, as exceljs does. A column with a style and no width keeps Excel's default width (exceljs writes 9), and a styled row with no cells is written (exceljs leaves it out).
-- Not there yet: page setup, and inserting and removing columns. Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
+- Not there yet: page setup, and inserting and removing columns (`spliceColumns`; the sheetcraft `ws.insertColumns` and `ws.deleteColumns` exist). Use the objects underneath for these meanwhile: each object has `.sheetcraft`, the sheetcraft workbook, sheet or cell it works on, and the two APIs can be mixed.
 
 Streaming writes go through `stream.xlsx.WorkbookWriter`, as in exceljs:
 
@@ -294,7 +304,7 @@ for await (const row of book.rows("Data")) {
 
 Cell values: text, numbers, booleans, dates, error values, formulas (text and cached result), number formats, multiple sheets, 1900 and 1904 date systems.
 
-Rows: inserting and deleting rows (`ws.insertRows`, `ws.deleteRows`) as Excel does, with formulas, names, merges, rules, tables and pictures following.
+Rows and columns: inserting and deleting them (`ws.insertRows`, `ws.deleteRows`, `ws.insertColumns`, `ws.deleteColumns`) as Excel does, with formulas, names, merges, rules, tables and pictures following.
 
 Formulas: a shared formula (how Excel stores a formula filled down or across) is read into every cell of its block, with its references moved as Excel moves them, and written back as ordinary formulas. Array formulas (Ctrl+Shift+Enter) keep the range they fill in `cell.arrayRange`.
 

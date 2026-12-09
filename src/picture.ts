@@ -6,7 +6,7 @@ import { kid, kids, parseXml, type XmlElement } from "./xml.js";
 import { escA, nsOf, relType, relsFor, rootAttrs, serialize, RelMap, type Pkg, type Rel } from "./carry.js";
 import { crc32 } from "./zip.js";
 import type { Worksheet } from "./workbook.js";
-import type { RowShift } from "./formula.js";
+import { lineMax, type RowShift } from "./formula.js";
 
 /** EMU (English Metric Units) per pixel at 96 DPI; drawing positions and sizes are in EMU. */
 export const EMU_PER_PIXEL = 9525;
@@ -436,35 +436,49 @@ export function drawingXml(ws: Worksheet, pictures: readonly Picture[], media: M
   return { xml, rels, kept };
 }
 
-// ---------- inserting and deleting rows ----------
+// ---------- inserting and deleting rows and columns ----------
 
-type Point = { row: number; rowOffset?: number };
+type Point = { row: number; rowOffset?: number; col?: number; colOffset?: number };
+const keys = (s: RowShift) => (s.cols ? (["col", "colOffset"] as const) : (["row", "rowOffset"] as const));
 
-/** A corner after rows moved; `edge`: it is a bottom edge, so one at the very top of row `at` stays put. */
+/** A corner after lines moved; `edge`: it is a bottom (right) edge, so one at the very start of line `at` stays put. */
 function shiftPoint(p: Point, s: RowShift, edge: boolean): Point {
-  const off = p.rowOffset ?? 0;
+  const [k, ko] = keys(s);
+  const max = lineMax(s);
+  const at = p[k]!;
+  const off = p[ko] ?? 0;
   if (s.count > 0) {
-    const moves = p.row > s.at || (p.row === s.at && !(edge && off === 0));
-    return moves ? { ...p, row: Math.min(p.row + s.count, MAX_ROW) } : p;
+    const moves = at > s.at || (at === s.at && !(edge && off === 0));
+    return moves ? { ...p, [k]: Math.min(at + s.count, max) } : p;
   }
   const end = s.at - s.count - 1;
-  if (p.row < s.at) return p;
-  if (p.row <= end) return { ...p, row: s.at, rowOffset: 0 };
-  return { ...p, row: p.row + s.count };
+  if (at < s.at) return p;
+  if (at <= end) return { ...p, [k]: s.at, [ko]: 0 };
+  return { ...p, [k]: at + s.count };
 }
 
 /** How far a picture that keeps its size moves: by where its top-left corner goes. */
 function moveBy(from: Point, s: RowShift): number {
-  return shiftPoint(from, s, false).row - from.row;
+  const k = keys(s)[0];
+  return shiftPoint(from, s, false)[k]! - from[k]!;
 }
 
-const MAX_ROW = 1048576;
-const below = (a: Point, b: Point) => a.row < b.row || (a.row === b.row && (a.rowOffset ?? 0) < (b.rowOffset ?? 0));
+/** The far corner of a picture that keeps its size, moved by `d`. */
+function moveTo(to: Point, s: RowShift, d: number): Point {
+  const k = keys(s)[0];
+  return { ...to, [k]: Math.min(Math.max(to[k]! + d, 1), lineMax(s)) };
+}
+
+const before = (a: Point, b: Point, s: RowShift) => {
+  const [k, ko] = keys(s);
+  return a[k]! < b[k]! || (a[k] === b[k] && (a[ko] ?? 0) < (b[ko] ?? 0));
+};
 
 /**
- * Move the sheet's pictures, and the charts and shapes kept from its drawing, for rows inserted or
- * deleted, as Excel does: what moves and sizes with cells stretches or shrinks, what only moves
- * keeps its size, absolute ones stay. One that moves and sizes and lies wholly in deleted rows goes.
+ * Move the sheet's pictures, and the charts and shapes kept from its drawing, for rows or columns
+ * inserted or deleted, as Excel does: what moves and sizes with cells stretches or shrinks, what
+ * only moves keeps its size, absolute ones stay. One that moves and sizes and lies wholly in
+ * deleted lines goes.
  */
 export function shiftPictures(ws: Worksheet, s: RowShift): void {
   for (let i = ws.pictures.length - 1; i >= 0; i--) {
@@ -476,11 +490,11 @@ export function shiftPictures(ws: Worksheet, s: RowShift): void {
       if (!d) continue;
       const from = { ...a.from, ...shiftPoint(a.from, s, false) };
       if (a.type === "oneCell") ws.pictures[i].anchor = { ...a, from };
-      else ws.pictures[i].anchor = { ...a, from, to: { ...a.to, row: Math.min(Math.max(a.to.row + d, 1), MAX_ROW) } };
+      else ws.pictures[i].anchor = { ...a, from, to: { ...a.to, ...moveTo(a.to, s, d) } };
       continue;
     }
     const from = shiftPoint(a.from, s, false), to = shiftPoint(a.to, s, true);
-    if (!below(from, to)) ws.pictures.splice(i, 1);
+    if (!before(from, to, s)) ws.pictures.splice(i, 1);
     else ws.pictures[i].anchor = { ...a, from: { ...a.from, ...from }, to: { ...a.to, ...to } };
   }
   const src = drawingSources.get(ws);
@@ -493,11 +507,13 @@ function shiftKept(el: XmlElement, s: RowShift): boolean {
   if (el.name !== "twoCellAnchor" && el.name !== "oneCellAnchor") return true;
   const fromEl = kid(el, "from"), toEl = kid(el, "to");
   if (!fromEl) return true;
-  const get = (p: XmlElement): Point => ({ row: int(p, "row") + 1, rowOffset: int(p, "rowOff") });
+  const [k, ko] = keys(s);
+  const [tag, tagOff] = s.cols ? ["col", "colOff"] : ["row", "rowOff"];
+  const get = (p: XmlElement): Point => ({ row: 0, [k]: int(p, tag) + 1, [ko]: int(p, tagOff) });
   const put = (p: XmlElement, pt: Point) => {
-    const r = kid(p, "row"), o = kid(p, "rowOff");
-    if (r) r.children = [String(pt.row - 1)];
-    if (o && pt.rowOffset !== undefined) o.children = [String(pt.rowOffset)];
+    const r = kid(p, tag), o = kid(p, tagOff);
+    if (r) r.children = [String(pt[k]! - 1)];
+    if (o && pt[ko] !== undefined) o.children = [String(pt[ko])];
   };
   const from = get(fromEl);
   const sizing = el.name === "twoCellAnchor" && toEl && (el.attrs.editAs ?? "twoCell") === "twoCell";
@@ -506,14 +522,11 @@ function shiftKept(el: XmlElement, s: RowShift): boolean {
     const d = moveBy(from, s);
     if (!d) return true;
     put(fromEl, shiftPoint(from, s, false));
-    if (toEl) {
-      const to = get(toEl);
-      put(toEl, { row: Math.min(Math.max(to.row + d, 1), MAX_ROW), rowOffset: to.rowOffset });
-    }
+    if (toEl) put(toEl, moveTo(get(toEl), s, d));
     return true;
   }
   const f = shiftPoint(from, s, false), t = shiftPoint(get(toEl!), s, true);
-  if (!below(f, t)) return false;
+  if (!before(f, t, s)) return false;
   put(fromEl, f);
   put(toEl!, t);
   return true;
