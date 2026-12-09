@@ -182,7 +182,7 @@ export const SHEET_ORDER = [
   "legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts",
   "extLst",
 ];
-const SHEET_MODELLED = new Set(["sheetPr", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "dimension", "sheetViews", "cols", "sheetData", "autoFilter", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks", "tableParts", "drawing"]);
+const SHEET_MODELLED = new Set(["sheetPr", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "sheetProtection", "dimension", "sheetViews", "cols", "sheetData", "autoFilter", "mergeCells", "conditionalFormatting", "dataValidations", "hyperlinks", "tableParts", "drawing"]);
 
 // CT_Workbook child order (18.2.27).
 export const BOOK_ORDER = [

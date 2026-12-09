@@ -8,7 +8,8 @@ import { buildTable, type Table, type TableOptions } from "./table.js";
 import { buildPicture, type AddPictureOptions, type Picture } from "./picture.js";
 import { owners, shiftRows } from "./rows.js";
 import { getPrintArea, getPrintTitles, setPrintArea, setPrintTitles, type PrintTitles } from "./print.js";
-import type { HeaderFooter, OutlineSummary, PageMargins, PageSetup, PrintOptions, SheetView } from "./page.js";
+import type { HeaderFooter, OutlineSummary, PageMargins, PageSetup, PrintOptions, SheetProtection, SheetView } from "./page.js";
+import { sheetPasswordHash } from "./page.js";
 
 /** An Excel error value such as #DIV/0! or #N/A. */
 export class CellError {
@@ -264,6 +265,8 @@ export class Worksheet {
   pageSetup?: PageSetup;
   /** Text printed at the top and bottom of every page. */
   headerFooter?: HeaderFooter;
+  /** Sheet protection flags and password hash; undefined means not protected. */
+  protection?: SheetProtection;
   /** Manual page breaks: a break after each of these rows (1-based), sorted. */
   rowBreaks: number[] = [];
   /** Manual page breaks after each of these columns (1-based). */
@@ -285,6 +288,18 @@ export class Worksheet {
   }
   set printTitles(titles: PrintTitles | undefined) {
     setPrintTitles(owners.get(this), this, titles);
+  }
+
+  /**
+   * Protects the sheet. With a password, stores Excel's old 16-bit hash (a deterrent, not security).
+   * `options` sets flags such as { formatCells: false } to allow an action.
+   */
+  protect(password?: string, options: Omit<SheetProtection, "password" | "algorithmName" | "hashValue" | "saltValue" | "spinCount"> = {}): void {
+    this.protection = { sheet: true, ...options, ...(password ? { password: sheetPasswordHash(password) } : {}) };
+  }
+  /** Removes sheet protection. */
+  unprotect(): void {
+    this.protection = undefined;
   }
 
   constructor(public name: string) {

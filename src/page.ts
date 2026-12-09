@@ -90,6 +90,50 @@ export interface OutlineSummary {
   right?: boolean;
 }
 
+/**
+ * Sheet protection (Review ▸ Protect Sheet). Attributes keep the file's meaning: for every action
+ * flag, true means the action is still PREVENTED while the sheet is protected, false means it is
+ * allowed. Excel's defaults when unset: formatCells, formatColumns, formatRows, insertColumns,
+ * insertRows, insertHyperlinks, deleteColumns, deleteRows, sort, autoFilter, pivotTables are
+ * prevented (true); selectLockedCells and selectUnlockedCells are allowed (false); objects and
+ * scenarios are not protected (false).
+ */
+export interface SheetProtection {
+  /** The sheet is protected (the other flags only apply then). */
+  sheet?: boolean;
+  objects?: boolean;
+  scenarios?: boolean;
+  formatCells?: boolean;
+  formatColumns?: boolean;
+  formatRows?: boolean;
+  insertColumns?: boolean;
+  insertRows?: boolean;
+  insertHyperlinks?: boolean;
+  deleteColumns?: boolean;
+  deleteRows?: boolean;
+  selectLockedCells?: boolean;
+  sort?: boolean;
+  autoFilter?: boolean;
+  pivotTables?: boolean;
+  selectUnlockedCells?: boolean;
+  /** Old 16-bit password hash as 4 hex digits; see sheetPasswordHash. */
+  password?: string;
+  /** Modern password hash (e.g. "SHA-512"), with hashValue, saltValue (base64) and spinCount as stored in the file. */
+  algorithmName?: string;
+  hashValue?: string;
+  saltValue?: string;
+  spinCount?: number;
+}
+
+/** Excel's old sheet password hash (the `password` attribute): 4 uppercase hex digits. Not secure; it only deters casual edits. */
+export function sheetPasswordHash(password: string): string {
+  let h = 0;
+  const rot = (x: number) => ((x >> 14) & 1) | ((x << 1) & 0x7fff);
+  for (let i = password.length - 1; i >= 0; i--) h = rot(h) ^ (password.charCodeAt(i) & 0xffff);
+  h = rot(h) ^ password.length ^ 0xce4b;
+  return h.toString(16).toUpperCase().padStart(4, "0");
+}
+
 type Kind = "b" | "n" | "s";
 type Spec = Record<string, Kind>;
 
@@ -97,6 +141,11 @@ const VIEW: Spec = {
   showGridLines: "b", showRowColHeaders: "b", showZeros: "b", rightToLeft: "b", showRuler: "b", showOutlineSymbols: "b",
   showWhiteSpace: "b", tabSelected: "b", zoomScale: "n", zoomScaleNormal: "n", zoomScalePageLayoutView: "n",
   zoomScaleSheetLayoutView: "n", view: "s", topLeftCell: "s",
+};
+const PROTECTION: Spec = {
+  algorithmName: "s", hashValue: "s", saltValue: "s", spinCount: "n", sheet: "b", objects: "b", scenarios: "b", formatCells: "b",
+  formatColumns: "b", formatRows: "b", insertColumns: "b", insertRows: "b", insertHyperlinks: "b", deleteColumns: "b", deleteRows: "b",
+  selectLockedCells: "b", sort: "b", autoFilter: "b", pivotTables: "b", selectUnlockedCells: "b", password: "s",
 };
 const MARGINS: Spec = { left: "n", right: "n", top: "n", bottom: "n", header: "n", footer: "n" };
 const PRINT: Spec = { horizontalCentered: "b", verticalCentered: "b", headings: "b", gridLines: "b" };
@@ -178,6 +227,7 @@ export interface SheetSettings {
   printOptions?: PrintOptions;
   pageSetup?: PageSetup;
   headerFooter?: HeaderFooter;
+  protection?: SheetProtection;
   rowBreaks: number[];
   colBreaks: number[];
 }
@@ -215,6 +265,8 @@ export function readSettings(doc: XmlElement): SheetSettings {
   const fit = pr && kid(pr, "pageSetUpPr");
   if (fit && fit.attrs.fitToPage !== undefined) ps.fitToPage = bool(fit.attrs.fitToPage);
   if (Object.keys(ps).length) s.pageSetup = ps;
+  const pr2 = readAttrs(kid(doc, "sheetProtection"), PROTECTION) as SheetProtection | undefined;
+  if (kid(doc, "sheetProtection")) s.protection = pr2 ?? {};
   const hfEl = kid(doc, "headerFooter");
   if (hfEl) {
     const hf = (readAttrs(hfEl, HF) ?? {}) as HeaderFooter;
@@ -239,6 +291,7 @@ export interface SheetSettingsSource {
     printOptions?: PrintOptions;
     pageSetup?: PageSetup;
     headerFooter?: HeaderFooter;
+    protection?: SheetProtection;
     rowBreaks: number[];
     colBreaks: number[];
   };
@@ -275,6 +328,12 @@ export function checkSettings(ws: SheetSettingsSource["ws"]) {
     intIn(`${w}: pageSetup`, "verticalDpi", p.verticalDpi, 1, 65535);
     if (p.firstPageNumber !== undefined && (!Number.isInteger(p.firstPageNumber) || p.firstPageNumber < -32767 || p.firstPageNumber > 32767))
       throw new Error(`${w}: pageSetup: firstPageNumber must be a whole number`);
+  }
+  if (ws.protection) {
+    check(w, ws.protection, PROTECTION);
+    const p = ws.protection;
+    if (p.password !== undefined && !/^[0-9A-Fa-f]{1,4}$/.test(p.password)) throw new Error(`${w}: protection.password must be 1 to 4 hex digits (use sheetPasswordHash)`);
+    intIn(`${w}: protection`, "spinCount", p.spinCount, 0, 10000000);
   }
   if (ws.headerFooter) {
     check(w, ws.headerFooter, HF, [...HF_TEXT]);
@@ -343,6 +402,7 @@ export function settingsXml(s: SheetSettingsSource, serializeEl: (e: XmlElement)
   void _f;
   const oldS = root && kid(root, "pageSetup");
   if (Object.keys(setup).length) gen.pageSetup = el("pageSetup", attrsXml(setup, SETUP, oldS));
+  if (ws.protection) gen.sheetProtection = el("sheetProtection", attrsXml(ws.protection, PROTECTION, root && kid(root, "sheetProtection")));
   if (ws.headerFooter) {
     const hf = ws.headerFooter;
     const text = HF_TEXT.filter((k) => hf[k] !== undefined && hf[k] !== "").map((k) => `<${k}>${escapeText(hf[k]!)}</${k}>`).join("");
@@ -355,4 +415,4 @@ export function settingsXml(s: SheetSettingsSource, serializeEl: (e: XmlElement)
 }
 
 /** Elements settingsXml writes, so the carried copies are dropped. */
-export const SETTINGS_ELEMENTS = ["sheetPr", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks"];
+export const SETTINGS_ELEMENTS = ["sheetPr", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "sheetProtection"];
