@@ -1108,3 +1108,58 @@ test("row and column styles are the file's row and column formats", async () => 
   assert.deepEqual(s.getRow(5).fill, { type: "pattern", pattern: "solid", fgColor: { argb: "FFDDEEFF" } });
   assert.equal(s.getRow(3).fill, undefined);
 });
+
+test("spliceColumns: insert, delete and replace columns; widths, keys, headers and references follow", async () => {
+  const wb = new Workbook();
+  const ws = wb.addWorksheet("S");
+  const other = wb.addWorksheet("T");
+  ws.columns = [
+    { header: "A", key: "a", width: 11 },
+    { header: "B", key: "b", width: 12 },
+    { header: "C", key: "c", width: 13 },
+    { header: "D", key: "d", width: 14 },
+  ];
+  ws.addRow({ a: 1, b: 2, c: 3, d: 4 });
+  ws.addRow({ a: 5, b: 6, c: 7, d: 8 });
+  ws.getCell("E2").value = { formula: "SUM(A2:D2)", result: 26 };
+  other.getCell("A1").value = { formula: "S!D2", result: 8 };
+  ws.mergeCells("C3:D3");
+  wb.definedNames.add("S!$D$2", "dee");
+
+  ws.spliceColumns(2, 0, ["x", 0], ["y", ""]); // insert two columns before B
+  assert.deepEqual(ws.getRow(2).values, [, 1, 0, "", 2, 3, 4, { formula: "SUM(A2:F2)", result: 26 }]);
+  assert.deepEqual(ws.getRow(1).values.slice(1, 4), ["A", "x", "y"]);
+  assert.deepEqual(ws.getRow(3).values.slice(1, 5), [5, , , 6]);
+  assert.equal(other.getCell("A1").formula, "S!F2");
+  assert.deepEqual(ws.sheetcraft.merges, ["E3:F3"]);
+  assert.deepEqual(wb.definedNames.getRanges("dee").ranges, ["S!$F$2"]);
+  assert.deepEqual(ws.columns.slice(0, 6).map((c) => c.width), [11, undefined, undefined, 12, 13, 14]);
+  assert.deepEqual(ws.columns.slice(0, 6).map((c) => c.key), ["a", undefined, undefined, "b", "c", "d"]);
+  assert.equal(ws.getColumn("d").number, 6);
+  
+  ws.spliceColumns(2, 2); // delete them again
+  assert.deepEqual(ws.getRow(2).values, [, 1, 2, 3, 4, { formula: "SUM(A2:D2)", result: 26 }]);
+  assert.deepEqual(ws.columns.slice(0, 4).map((c) => c.width), [11, 12, 13, 14]);
+  assert.equal(ws.getColumn("b").number, 2);
+  assert.equal(ws.getColumn(2).header, "B");
+
+  ws.spliceColumns(2, 1, ["new1", "n"], ["new2"]); // replace B, insert one more
+  assert.deepEqual(ws.getRow(1).values.slice(1, 6), ["A", "new1", "new2", "C", "D"]);
+  assert.deepEqual(ws.getRow(2).values.slice(1, 6), [1, "n", , 3, 4]);
+  assert.equal(ws.getColumn(2).width, undefined);
+  assert.equal(ws.getColumn("c").number, 4);
+  ws.spliceColumns(2, 3, ["only"]); // replace one, delete two: the formula's range shrinks
+  assert.deepEqual(ws.getRow(1).values.slice(1, 4), ["A", "only", "D"]);
+  assert.deepEqual(ws.getRow(2).getCell(4).formula, "SUM(A2:C2)");
+  assert.equal(ws.getColumn("d").number, 3);
+  ws.spliceColumns(3, 1); // the last deleted column takes its key with it
+  assert.equal(ws.getColumn(2).key, undefined);
+  assert.equal(ws.getColumn("d").number, 4);
+  ws.spliceColumns(3, 0, ["back"]);
+
+  const back = new Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  assert.deepEqual(back.getWorksheet("S")!.getRow(1).values.slice(1, 4), ["A", "only", "back"]);
+  assert.equal(back.getWorksheet("T")!.getCell("A1").formula, "S!#REF!");
+  assert.throws(() => ws.spliceColumns(0, 1), /out of range/);
+});

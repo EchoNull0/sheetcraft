@@ -215,6 +215,25 @@ function build(lib, { strict = false } = {}) {
   rw.duplicateRow(1, 2, true);
   rw.spliceRows(12, 1, ["x"], ["y"]);
   rw.addRow(["end"], "i");
+
+  // Inserting and removing columns, same limits as for rows. Values 0 and "" are left out: exceljs
+  // turns them into empty cells.
+  const cl = wb.addWorksheet("Cols");
+  cl.columns = [
+    { header: "A", key: "a", width: 11 },
+    { header: "B", key: "b", width: 12 },
+    { header: "C", key: "c", width: 13 },
+    { header: "D", key: "d", width: 14 },
+    { header: "E", key: "e", width: 15 },
+  ];
+  for (let r = 2; r <= 6; r++) cl.addRow({ a: r, b: r * 10, c: `c${r}`, d: r * 100, e: `e${r}` });
+  cl.getCell("B3").font = { bold: true };
+  cl.getCell("D4").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } };
+  cl.getColumn("c").font = { italic: true };
+  cl.spliceColumns(2, 0, ["x1", 1, 2], ["y1", 3, 4, 5]);
+  cl.spliceColumns(5, 1);
+  cl.spliceColumns(1, 1, ["rep", 7, 8, 9, 10, 11]);
+  cl.spliceColumns(3, 2, ["m", 5]);
   return wb;
 }
 
@@ -324,8 +343,14 @@ function compare(label, a, b, expected = EXTRA_ROWS) {
   } else console.log(`✓ ${label}`);
 }
 
+/**
+ * Known differences in memory after spliceColumns: exceljs keeps empty cells where cells moved away
+ * (so rows count more cells), and gives columns F to J, which it never defined, width 9.
+ */
+const COLS_IN_MEMORY = [".Cols.counts", ".Cols.rows", ".Cols.columns"];
+
 // Probing makes cells (getCell does), so the files are written from fresh builds.
-compare("in memory", probe(build(theirs)), probe(build(ours)), [...EXTRA_ROWS, ".Extras.cells.D12.validation", ".Extras.cells.E13.validation"]);
+compare("in memory", probe(build(theirs)), probe(build(ours)), [...EXTRA_ROWS, ".Extras.cells.D12.validation", ".Extras.cells.E13.validation", ...COLS_IN_MEMORY]);
 
 const fileTheirs = join(dir, "exceljs.xlsx");
 const fileOurs = join(dir, "sheetcraft.xlsx");

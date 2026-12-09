@@ -1116,6 +1116,47 @@ export class Worksheet {
     this.workbook.shiftRows(this, start + kept, inserts.length - count);
     inserts.forEach((v, i) => this.#replaceRow(start + i, v));
   }
+  /**
+   * As exceljs: remove `count` columns at `start` and put a column for each of `inserts` there; each
+   * insert is an array of values by row (index 0 is row 1). Columns to the right move as with
+   * Excel's Insert and Delete, so formulas, names, merges, rules, tables and pictures follow them,
+   * as do column widths, styles, keys and headers. Columns given values are replaced whole. Unlike
+   * exceljs, a value of 0 or "" is kept and values below the last row are written.
+   */
+  spliceColumns(start: number, count: number, ...inserts: CellValue[][]): void {
+    if (!Number.isInteger(start) || start < 1 || start > MAX_COLS) throw new RangeError(`column out of range: ${start}`);
+    if (!Number.isInteger(count) || count < 0) throw new RangeError(`column count must be a whole number ≥ 0: ${count}`);
+    const kept = Math.min(count, inserts.length);
+    this.workbook.shiftRows(this, start + kept, inserts.length - count, true);
+    inserts.forEach((v, i) => this.#replaceColumn(start + i, v));
+  }
+  /** Clear column `n` (cells, definition) and give it these values by row. */
+  #replaceColumn(n: number, values: CellValue[]) {
+    for (const cells of [...cellsByRow(this.sheetcraft).values()]) for (const c of [...cells]) if (c.col === n) this.sheetcraft.deleteCell(c.address);
+    this.sheetcraft.columns.delete(n);
+    this.headers.delete(n);
+    this.setColumnKey(n, undefined);
+    this.#fillMerges();
+    values.forEach((v, i) => {
+      if (v !== undefined && v !== null) this.getCell(i + 1, n).value = v;
+    });
+  }
+  /** @internal After columns moved underneath: keys and headers go with them. */
+  columnsShifted(at: number, count: number) {
+    const to = (n: number) => (n < at ? n : count < 0 && n < at - count ? undefined : n + count);
+    const keys = [...this.#keys];
+    this.#keys.clear();
+    for (const [k, n] of keys) {
+      const m = to(n);
+      if (m !== undefined) this.#keys.set(k, m);
+    }
+    const heads = [...this.headers];
+    this.headers.clear();
+    for (const [n, h] of heads) {
+      const m = to(n);
+      if (m !== undefined) this.headers.set(m, h);
+    }
+  }
   /** Insert a row of values before row `pos`. `style`: "i" copies the style of the row above, "o" of the row below; "+" also styles empty cells. */
   insertRow(pos: number, values: RowValues, style: RowStyleOption = "n"): Row {
     this.spliceRows(pos, 0, values);
@@ -2752,7 +2793,7 @@ export class Workbook {
    * reaches every sheet (formulas, tables, rules), so changes held in exceljs models go into the
    * sheetcraft one first, and the models are made again from it after.
    */
-  shiftRows(ws: Worksheet, at: number, count: number): void {
+  shiftRows(ws: Worksheet, at: number, count: number, cols = false): void {
     if (count === 0) return;
     for (const s of this.#core.sheets)
       for (const t of s.tables) {
@@ -2762,7 +2803,10 @@ export class Workbook {
       }
     for (const s of this.#core.sheets) this.#sheets.get(s)?.cf.sync();
     const before = new Map(this.#core.sheets.map((s) => [s, JSON.stringify(s.conditionalFormats)]));
-    if (count > 0) ws.sheetcraft.insertRows(at, count);
+    if (cols) {
+      if (count > 0) ws.sheetcraft.insertColumns(at, count);
+      else ws.sheetcraft.deleteColumns(at, -count);
+    } else if (count > 0) ws.sheetcraft.insertRows(at, count);
     else ws.sheetcraft.deleteRows(at, -count);
     for (const s of this.#core.sheets) {
       // a list the edit did not touch stays as given
@@ -2770,6 +2814,7 @@ export class Workbook {
       for (const t of s.tables) tableWrappers.get(t)?.refresh();
     }
     ws.rowsShifted();
+    if (cols) ws.columnsShifted(at, count);
   }
   /** Read image files added by filename into the pictures that use them. */
   async #loadImageFiles(): Promise<void> {
@@ -3137,6 +3182,9 @@ export class StreamWorksheetWriter extends Worksheet {
 
   spliceRows(..._args: unknown[]): void {
     throw new Error("rows cannot be inserted or deleted in a streaming sheet");
+  }
+  spliceColumns(..._args: unknown[]): void {
+    throw new Error("columns cannot be inserted or deleted in a streaming sheet");
   }
   insertRow(..._args: unknown[]): Row {
     throw new Error("rows cannot be inserted or deleted in a streaming sheet");
