@@ -154,17 +154,17 @@ await build(ours, files["sheetcraft file"], false);
 await build(ours, files["sheetcraft streamed file"], true);
 
 // exceljs's streaming reader goes through the ZIP in order and needs the workbook, its relationships
-// and the shared text before the sheets. Otherwise it fails (its own in-memory file, where
-// xl/workbook.xml comes last: "Cannot read properties of undefined (reading 'sheets')"), or names
-// the sheets Sheet1, Sheet2, … and drops some (streamed files, where those parts come after the
-// sheets). sheetcraft reads by offset, so the order does not matter. The rows expected are what
-// exceljs reads from a copy with the parts in its order.
+// and the shared text before the sheets. Otherwise it can fail (its own in-memory file, where
+// xl/workbook.xml comes last: "Cannot read properties of undefined (reading 'sheets')" on macOS,
+// not every time elsewhere), or names the sheets Sheet1, Sheet2, … and drops some (streamed files,
+// where those parts come after the sheets). sheetcraft reads by offset, so the order does not
+// matter. The rows expected are what exceljs reads from a copy with the parts in its order.
 try {
   await probe(theirs, files["exceljs file"], {}, "iterate");
-  console.error("exceljs now reads its own file: compare with it directly");
-  failures++;
+  console.log("(exceljs read its own in-memory file this time)");
 } catch (e) {
   if (!/reading 'sheets'/.test(e.message)) throw e;
+  console.log("(exceljs failed on its own in-memory file, as it can)");
 }
 const stand = {};
 for (const [label, file] of Object.entries(files)) {
