@@ -1,6 +1,6 @@
 # sheetcraft
 
-Read and write Excel `.xlsx` files from TypeScript or JavaScript.
+Read and write Excel `.xlsx` files (spreadsheets, OOXML) from TypeScript or JavaScript, in Node.js and the browser.
 
 - No runtime dependencies. Compression uses the platform's `CompressionStream`, so the same code runs in Node 20+ and modern browsers.
 - Dates are written and read as UTC wall-clock time, so results do not depend on the machine's time zone.
